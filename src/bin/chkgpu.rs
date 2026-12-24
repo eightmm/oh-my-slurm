@@ -2,27 +2,11 @@ use clap::Parser;
 #[derive(Parser)]
 #[command(version=sgpu::VERSION,about="One-shot Slurm allocation matrix; no compute-node requests")]
 struct Args {
-    #[arg(
-        long,
-        help = "Compact node capacity and pending-reason report instead of allocation matrices"
-    )]
-    summary: bool,
-    #[arg(
-        long,
-        value_enum,
-        default_value = "auto",
-        help = "Color output; auto respects NO_COLOR and TERM=dumb"
-    )]
-    color: sgpu::quickview::ColorMode,
+    #[command(flatten)]
+    options: sgpu::quickview::Options,
 }
 fn main() {
-    let args = Args::parse();
-    let view = if args.summary {
-        sgpu::quickview::View::Summary
-    } else {
-        sgpu::quickview::View::Matrix
-    };
-    if let Err(error) = sgpu::quickview::run(args.color, view) {
+    if let Err(error) = Args::parse().options.run() {
         eprintln!("chkgpu: {error}");
         std::process::exit(1);
     }
