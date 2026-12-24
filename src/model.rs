@@ -173,7 +173,18 @@ model!(Failures {
     count: u32 = 0,
     jobid: String = String::new(),
     outcome: String = String::new(),
-    ended: f64 = 0.0
+    ended: f64 = 0.0,
+    name: String = String::new(),
+    // Every ended job by outcome, including completed and cancelled ones.
+    outcomes: BTreeMap<String, u32> = BTreeMap::new()
+});
+
+model!(AccountLimits {
+    user: String = String::new(),
+    per_job: String = String::new(),
+    total: String = String::new(),
+    max_jobs: u32 = 0,
+    max_submit: u32 = 0
 });
 
 // Zero limits mean unset/unlimited; zero timestamps mean never observed.
@@ -183,7 +194,8 @@ model!(Policy {
     partitions: Vec<Partition> = Vec::new(),
     qos: Vec<Qos> = Vec::new(),
     failures_observed_at: f64 = 0.0,
-    failures: Vec<Failures> = Vec::new()
+    failures: Vec<Failures> = Vec::new(),
+    limits: Vec<AccountLimits> = Vec::new()
 });
 
 model!(Snapshot {

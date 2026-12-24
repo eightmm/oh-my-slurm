@@ -502,10 +502,14 @@ pub struct CpuFree {
     pub total: u32,
     pub free: u32,
     pub per_node: u32,
+    /// Most cores one job can get on a single node.
+    pub largest: u32,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Capacity {
+    /// GPUs that can start together, counting shared CPU/RAM budgets once.
+    pub startable: u32,
     pub gpus: Vec<Startable>,
     pub cpus: Vec<CpuFree>,
     /// Idle GPUs whose node lacks the CPUs or RAM each GPU brings along.
@@ -576,6 +580,7 @@ pub fn capacity(nodes: &[Node], policy: &Policy) -> Capacity {
                 row.free += free.min(fits);
                 row.vram_gib = row.vram_gib.max(vram_gib(node, &model));
             }
+            out.startable += offered.min(fits);
             if accepting && known && partition.state == "UP" {
                 if blocked > 0 {
                     out.blocked.insert(node.name.clone(), blocked);
@@ -624,7 +629,9 @@ pub fn capacity(nodes: &[Node], policy: &Policy) -> Capacity {
                 .filter(|job| job.partition == partition.name)
                 .map(|job| job.cpu_count)
                 .sum();
-            row.free += cap.saturating_sub(used).min(idle as u32);
+            let free = cap.saturating_sub(used).min(idle as u32);
+            row.free += free;
+            row.largest = row.largest.max(free);
         }
         if known {
             out.cpus.push(row);
@@ -884,6 +891,7 @@ mod tests {
             n.cpu_alloc = "52".into();
         });
         assert_eq!((mixed.gpus[0].free, mixed.gpus[1].free), (2, 2));
+        assert_eq!(mixed.startable, 2);
         assert_eq!((mixed.blocked["gpu3"], mixed.shared["gpu3"]), (2, 2));
         // GPU partitions sharing nodes are one pool, never CPU partitions.
         let mut overlap = policy.clone();

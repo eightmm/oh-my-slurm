@@ -165,14 +165,15 @@ fn welcome_uses_only_fresh_cached_data_and_keeps_shared_and_personal_output_sepa
     assert!(personal.contains("MY_CPU_JOB") && personal.contains("MY_PENDING"));
     assert!(!personal.contains("OTHER_JOB"));
     let shared = successful(fixture.run(&["welcome", "--scope", "cluster"]));
-    assert!(shared.contains("Oh My Slurm") && shared.contains("fixture-master"));
+    assert!(shared.contains("fixture-master"));
     assert!(
         !shared.contains("MY_CPU_JOB")
             && !shared.contains("MY_PENDING")
-            && !shared.contains("My jobs")
+            && !shared.contains(&fixture.user)
+            && !shared.contains("Welcome")
     );
     let colored = successful(fixture.run(&["welcome", "--color", "always"]));
-    assert!(colored.contains("\x1b[38;"));
+    assert!(colored.contains("\x1b[1;36m"));
     let plain = successful(
         fixture
             .command()

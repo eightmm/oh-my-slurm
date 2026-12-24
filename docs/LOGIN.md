@@ -1,33 +1,40 @@
 # Login summaries
 
-`sgpu welcome` shows a short overview using only the published snapshot. It never
+`sgpu welcome` shows the full login screen using only the published snapshot. It never
 queries Slurm, probes nodes or starts a collector. Missing, invalid or more than
 30-second-old data produces an unavailable message and a successful exit so a
-collector problem does not prevent login.
+collector problem does not prevent login. Site rules and contact still appear.
 
 ```bash
-sgpu welcome                       # Cluster and my jobs
+sgpu welcome                       # Server, free GPUs, my jobs, limits, rules
 sgpu welcome --scope cluster       # Public overview, safe for shared MOTD
 sgpu welcome --scope personal      # Actual executing account's jobs only
 sgpu welcome --width 60 --color never
 sgpu guide                         # Partitions, limits, examples, rules, contact
 ```
 
-The personal part starts with problems that need action and stays silent otherwise:
-failed jobs that ended in the last 24 hours, running jobs within one hour of their
-time limit, and pending jobs that cannot start as submitted. Cancelled jobs are not
-counted.
+Sections appear only when their data exists:
 
-The cluster part lists GPUs that are free now, with a submit command. A GPU counts
-as free only when its node also has the partition's default CPUs and RAM per GPU
-(`DefCpuPerGPU`, `DefMemPerGPU`) left. Counts use Slurm allocations, so priority,
-reservations and account limits can still delay a job.
+| Section | Content | Source |
+|---|---|---|
+| Server | Load, memory, disk activity and free space, with a status bar | Controller sample |
+| Free now | CPU cores and GPUs per model that can start a job now | Slurm allocations |
+| You | Jobs near their limit first, stuck jobs first, last 24 hours, account limits, own processes | Slurm, accounting |
+| Usage | Own rank and top five accounts by size and files | Filesystem quota accounting |
+| Quick reference | GPU and CPU flags, CPUs and RAM per GPU, time limits | Partitions, QOS |
+| Rules, Notice, Contact | Site text | `/etc/sgpu/welcome.json` |
 
-The collector reads partition and QOS limits and 24-hour failure counts every five
-minutes in the background. It publishes each account's failure count with the latest
-job ID and outcome in the shared snapshot. `SLURM_GPU_TUI_SACCT_SEC=0` turns off these
-QOS and failure queries. Without accounting, or when `PrivateData` hides jobs in Slurm or slurmdbd,
-the failure lines are omitted.
+A GPU counts as free only when its node also has the partition's default CPUs and RAM
+per GPU (`DefCpuPerGPU`, `DefMemPerGPU`) left. Priority, reservations and account
+limits can still delay a job. Disk activity is an average over the collector's sample
+interval; filesystems on RAID or network storage show space only. The usage box needs
+user quota accounting on the filesystem; no limit has to be set.
+
+The collector reads partition and QOS limits, account limits and 24-hour job outcomes
+every five minutes in the background. The shared snapshot then holds each account's
+outcome counts, its latest failed job (ID, name, outcome) and its limits.
+`SLURM_GPU_TUI_SACCT_SEC=0` turns off these accounting queries. Without accounting, or
+when `PrivateData` hides jobs or accounts in Slurm or slurmdbd, those lines are omitted.
 
 Shared MOTD is cached across accounts. Use `--scope cluster` there; put personal
 summaries in the user's interactive shell. The executing account comes from its
@@ -59,7 +66,7 @@ use `--no-login` there. To switch, rename the old script so that it no longer en
 sudo mv /etc/profile.d/login-info.sh /etc/profile.d/login-info.sh.disabled
 ```
 
-The installer creates an empty `/etc/sgpu/welcome.json` when none exists and never
+The installer creates a starter `/etc/sgpu/welcome.json` when none exists and never
 changes an existing one. A hook edited by hand is kept and reported, not updated.
 A hook problem is a warning and does not fail the installation. Uninstalling the master
 role removes an unedited hook and keeps `/etc/sgpu`. The hook is also silent when
@@ -85,28 +92,43 @@ login screen above stays silent.
 Other distributions can use an interactive-shell hook below; creating this
 directory alone does not configure PAM to use it.
 
-Optional `/etc/sgpu/welcome.json`:
+## Site settings
+
+Everything a site writes by hand is in `/etc/sgpu/welcome.json`; the rest is detected.
+Changes apply to the next login without a restart.
 
 ```json
 {
-  "title": "Research cluster",
-  "notice_file": "/etc/sgpu/notice",
-  "guide": "/path/to/cluster-guide.md",
-  "hints": ["Apps: module avail | module help NAME", "After a job: seff JOBID"],
+  "title": "",
+  "storage": ["/home", "/data"],
+  "usage_ranking": true,
+  "submit": ["CPUs and RAM follow the GPU count"],
+  "hints": ["Apps: module avail"],
   "rules": ["Do not compute on the login node"],
-  "submit": ["GPU partitions set CPUs and RAM from the GPU count"],
-  "contact": "Cluster administrators"
+  "notice_file": "/etc/sgpu/notice",
+  "contact": "Cluster administrators (questions, more resources)"
 }
 ```
 
-`rules`, `submit` and `contact` appear only in `sgpu guide`. Partition and QOS limits
-come from Slurm, so do not repeat them here.
+| Key | Meaning | When empty or missing |
+|---|---|---|
+| `title` | Name in the first line | Controller hostname |
+| `storage` | Filesystems to show, in this order | Up to four, `/home` first, without `/boot` |
+| `usage_ranking` | Top accounts by size and files | `true`; `false` hides the box |
+| `submit` | Up to four notes under the GPU example | None |
+| `hints` | Up to three extra lines in the quick reference | None |
+| `rules` | Up to eight site rules | A login-node rule when the controller runs no jobs |
+| `notice_file` | Temporary announcements | None |
+| `guide` | Path or link to a longer guide | None |
+| `contact` | Administrator contact | Section omitted |
+
+Partition, QOS and account limits come from Slurm, so do not repeat them here.
+`sgpu guide` uses the same file.
 
 Display configuration and notice files must be root-owned, world-readable,
 regular files, at most 8 KiB, and not writable by other accounts. Symlinks are
 rejected. Invalid settings produce a warning and the default display.
-Up to three nonempty hints can preserve useful site commands without listing all
-installed software. Keep policy hints conditional where administrators or other
+Keep policy hints conditional where administrators or other
 accounts have exceptions; an SSH connection alone does not prove job adoption.
 
 Notices show at most three active lines. Blank lines and `#` comments are skipped;
