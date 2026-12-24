@@ -645,17 +645,24 @@ fn log_path(value: &str, workdir: &str, legacy: bool) -> Option<PathBuf> {
 
 pub fn gpu_indices(gres: &str) -> Option<Vec<String>> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(?:^|,)gpu(?::[^,()]*)?\(IDX:([^)]+)\)").unwrap());
+    let re = RE.get_or_init(|| Regex::new(r"(?:^|,)gpu((?::[^,()]*)?)\(IDX:([^)]*)\)").unwrap());
     let mut all = Vec::new();
     let captures: Vec<_> = re.captures_iter(gres).collect();
     if gres.matches("IDX:").count() != captures.len() {
         return None;
     }
     for capture in captures {
-        if capture[1].eq_ignore_ascii_case("N/A") {
+        if capture[2].eq_ignore_ascii_case("N/A") {
             continue;
         }
-        for value in range_values(&capture[1], 1024usize.saturating_sub(all.len()))? {
+        // Untyped requests on mixed-type nodes list unused types as `gpu:T:0(IDX:)`.
+        if capture[2].is_empty() {
+            if !capture[1].ends_with(":0") {
+                return None;
+            }
+            continue;
+        }
+        for value in range_values(&capture[2], 1024usize.saturating_sub(all.len()))? {
             let value: u16 = value.parse().ok()?;
             all.push(value.to_string());
         }
@@ -1576,6 +1583,17 @@ mod tests {
         let good = parse_legacy(line, &queue.anchors, &queue.anchors).unwrap();
         assert_eq!(good.alloc["gpu1"]["0"], "42");
         assert!(good.logs["42"].merged);
+        let mixed = line.replace(
+            "GRES=gpu:1(IDX:0)",
+            "GRES=gpu:h100:0(IDX:),gpu:pro:1(IDX:3)",
+        );
+        let mixed = parse_legacy(&mixed, &queue.anchors, &queue.anchors).unwrap();
+        assert_eq!(mixed.alloc["gpu1"]["3"], "42");
+        assert_eq!(
+            gpu_indices("gpu:2080ti:1(IDX:1),gpu:a5000:0(IDX:)"),
+            Some(vec!["1".into()])
+        );
+        assert_eq!(gpu_indices("gpu:a5000:1(IDX:)"), None);
         for bad in [
             line.replace("alice(1001)", "alice(0)"),
             format!("{line}\n{line}"),
