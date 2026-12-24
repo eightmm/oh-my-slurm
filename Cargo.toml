@@ -55,3 +55,7 @@ path = "src/bin/chkfail.rs"
 [[bin]]
 name = "chkqueue"
 path = "src/bin/chkqueue.rs"
+
+[[bin]]
+name = "chkthread"
+path = "src/bin/chkthread.rs"

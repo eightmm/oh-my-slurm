@@ -43,6 +43,7 @@ pub struct Config {
     pub pending_alert_hours: f64,
     pub free_gpus_min: usize,
     pub mem_fair_factor: f64,
+    pub disk_alert_pct: f64,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -67,6 +68,7 @@ impl Default for Config {
             pending_alert_hours: 0.0,
             free_gpus_min: 0,
             mem_fair_factor: 0.0,
+            disk_alert_pct: 85.0,
         }
     }
 }
@@ -696,6 +698,43 @@ impl Notifier {
         {
             self.delivery.parent_pending.store(false, Ordering::Relaxed);
         }
+        if valid_threshold(self.config.disk_alert_pct) {
+            let critical = self.config.disk_alert_pct.max(95.0);
+            for disk in crate::host::volumes(&snapshot.controller, now) {
+                let used = disk.fullest();
+                if used < self.config.disk_alert_pct {
+                    continue;
+                }
+                let (tier, title) = if used >= critical {
+                    (
+                        "disk-critical",
+                        self.config
+                            .language("Disk almost full", "디스크 거의 가득 참"),
+                    )
+                } else {
+                    (
+                        "disk",
+                        self.config.language("Disk filling up", "디스크 부족"),
+                    )
+                };
+                let mut text = format!(
+                    "{title} {} · {} {:.0}% · {} {:.1} GiB",
+                    escape(&disk.mount),
+                    self.config.language("used", "사용"),
+                    disk.percent.floor(),
+                    self.config.language("free", "남음"),
+                    disk.available / 1_073_741_824.0
+                );
+                if let Some(files) = disk.files.filter(|v| *v >= self.config.disk_alert_pct) {
+                    text.push_str(&format!(
+                        " · {} {:.0}%",
+                        self.config.language("file slots used", "파일 수 한도 사용"),
+                        files.floor()
+                    ));
+                }
+                self.alert(format!("{tier}:{}", disk.mount), text, None, true, now);
+            }
+        }
         let clean = snapshot.errors.is_empty() && snapshot.scheduler.job_backend != "unavailable";
         if clean {
             for node in &snapshot.nodes {
@@ -1276,6 +1315,52 @@ mod tests {
                 .iter()
                 .any(|(_, text, _)| text.contains("#42"))
         );
+    }
+    #[test]
+    fn filling_disks_alert_per_level_without_a_scheduler_and_ignore_old_samples() {
+        let disk = |free: f64, files_free: u64, now: f64| {
+            let mut data = snapshot();
+            data.errors = "scheduler down".into();
+            data.controller = json!({"storage_observed_at": now, "filesystems": [
+                {"mount": "/", "total_bytes": 100.0, "available_bytes": free,
+                 "files_total": 100, "files_available": files_free},
+                {"mount": "/btrfs", "total_bytes": 100.0, "available_bytes": 90.0,
+                 "files_total": 0, "files_available": 0}
+            ]});
+            data
+        };
+        let sent = |extra: Value, steps: &[(f64, u64, f64, f64)]| {
+            let (_tmp, mut notifier, transport) = setup(extra);
+            for &(free, files, sampled, now) in steps {
+                notifier
+                    .process(&disk(free, files, sampled), &BTreeMap::new(), now)
+                    .unwrap();
+            }
+            drain(&notifier);
+            let posts = transport.0.lock().unwrap();
+            posts
+                .iter()
+                .map(|(_, text, _)| text.clone())
+                .filter(|text| text.contains("Disk"))
+                .collect::<Vec<_>>()
+        };
+        let texts = sent(
+            json!({}),
+            &[
+                (16.0, 90, 1000.0, 1000.0),
+                (14.0, 90, 1010.0, 1010.0),
+                (13.0, 90, 1020.0, 1020.0),
+                (4.0, 90, 1030.0, 1030.0),
+                (3.0, 90, 1040.0, 1040.0),
+            ],
+        );
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[0].contains("Disk filling up / · used 86%"));
+        assert!(texts[1].contains("Disk almost full / · used 96%"));
+        let files = sent(json!({}), &[(50.0, 3, 1000.0, 1000.0)]);
+        assert!(files[0].contains("used 50%") && files[0].contains("file slots used 97%"));
+        assert!(sent(json!({}), &[(1.0, 90, 1000.0, 2000.0)]).is_empty());
+        assert!(sent(json!({"disk_alert_pct": 0}), &[(1.0, 90, 1000.0, 1000.0)]).is_empty());
     }
     #[test]
     fn quiet_day_creates_one_parent_and_state_survives_restart() {

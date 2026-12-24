@@ -1,5 +1,6 @@
 use crate::{
     Result,
+    host::{self, Volume},
     job_view::Entry,
     model::{Job, Node, Partition, PendingJob, Snapshot, json_number},
     rules, runtime,
@@ -368,36 +369,15 @@ fn hint(reason: &str) -> (String, u8) {
     (text.into(), level)
 }
 
-struct Disk {
-    mount: String,
-    total: f64,
-    available: f64,
-    percent: f64,
+/// `/boot` matters to administrators only; their alerts still cover it.
+fn everyday(volume: &Volume) -> bool {
+    volume.mount != "/boot" && !volume.mount.starts_with("/boot/")
 }
 
-fn disks(data: &Snapshot, config: &Config, now: f64) -> Vec<Disk> {
-    if !crate::users::storage_fresh(&data.controller, now) {
-        return Vec::new();
-    }
-    let mut found: Vec<_> = data.controller["filesystems"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|fs| {
-            let mount = fs["mount"].as_str()?.to_string();
-            let total = json_number(&fs["total_bytes"]).filter(|v| *v > 0.0)?;
-            let available = json_number(&fs["available_bytes"]).filter(|v| *v >= 0.0)?;
-            let percent = (100.0 - 100.0 * available / total).clamp(0.0, 100.0);
-            Some(Disk {
-                mount,
-                total,
-                available,
-                percent,
-            })
-        })
-        .collect();
+fn disks(data: &Snapshot, config: &Config, now: f64) -> Vec<Volume> {
+    let mut found = host::volumes(&data.controller, now);
     if config.storage.is_empty() {
-        found.retain(|d| d.mount != "/boot" && !d.mount.starts_with("/boot/"));
+        found.retain(everyday);
         found.sort_by_key(|d| (d.mount != "/home", d.mount == "/"));
         found.truncate(4);
     } else {
@@ -408,7 +388,7 @@ fn disks(data: &Snapshot, config: &Config, now: f64) -> Vec<Disk> {
 }
 
 /// Load of the disk behind the first shown filesystem that has one.
-fn busy(data: &Snapshot, disks: &[Disk]) -> Option<(String, f64, Option<f64>, f64)> {
+fn busy(data: &Snapshot, disks: &[Volume]) -> Option<(String, f64, Option<f64>, f64)> {
     let filesystems = data.controller["filesystems"].as_array()?;
     let devices = data.controller["disks"].as_array()?;
     disks.iter().find_map(|disk| {
@@ -451,7 +431,15 @@ fn server(
     let memory_level = memory.map(|(used, total)| level(used / total, 0.75, 0.9));
     let io_level = io.as_ref().map(|io| level(io.1, 70.0, 90.0));
     let io_word = |lv: usize| ["OK", "MODERATE", "BUSY"][lv];
-    let fullest = disks.iter().map(|d| d.percent).reduce(f64::max);
+    // A full system disk hurts everyone even where the site does not list it.
+    let mut full = host::volumes(&data.controller, now);
+    full.retain(|d| everyday(d) && d.fullest() >= 85.0);
+    full.sort_by(|a, b| b.fullest().total_cmp(&a.fullest()));
+    let fullest = disks
+        .iter()
+        .chain(&full)
+        .map(|d| d.percent)
+        .reduce(f64::max);
     let disk_level = fullest.map(|p| level(p, 80.0, 90.0));
 
     let mut badges: Vec<(String, usize)> = Vec::new();
@@ -508,10 +496,29 @@ fn server(
         ]);
     } else if load_level == Some(2) || memory_level == Some(2) {
         out.push(&[span(BAD, "  ▲ The server is under heavy load right now.")]);
-    } else if disk_level == Some(2) {
-        out.push(&[span(BAD, "  ▲ Storage is almost full.")]);
-    } else if worst == Some(0) {
+    } else if worst == Some(0) && full.is_empty() {
         out.push(&[span(GREEN, "  ● Everything looks normal.")]);
+    }
+    let units = [("P", 5), ("T", 4), ("G", 3), ("M", 2)];
+    for disk in full.iter().take(3) {
+        let used = disk.fullest().floor();
+        out.push(&[
+            span(
+                if used >= 95.0 { BAD } else { WARN },
+                format!("  ▲ {} is {used:.0}% full", disk.mount),
+            ),
+            span(
+                YELLOW,
+                if disk.files.is_some_and(|files| files > disk.percent) {
+                    " by number of files: please delete files you no longer need.".into()
+                } else {
+                    format!(
+                        " ({} left): please delete files you no longer need.",
+                        bytes(disk.available, &units)
+                    )
+                },
+            ),
+        ]);
     }
     if worst.is_none() {
         return;
@@ -569,7 +576,6 @@ fn server(
         line.push(span(GREY, " MB/s"));
         out.row(&format!("{mount} I/O"), line);
     }
-    let units = [("P", 5), ("T", 4), ("G", 3), ("M", 2)];
     let column = disks
         .iter()
         .map(|d| d.mount.width().min(20))
@@ -1630,6 +1636,31 @@ mod tests {
         let text = show(Some(&data), &chosen, Scope::All, (1001, "alice"), 100);
         assert!(!text.contains("/home") && text.contains("[DISK 50%]") && text.contains("Be kind"));
         assert!(!text.contains("login node"));
+        assert!(!text.contains("full"));
+        // An unlisted system disk still warns, by space or by file count.
+        let chosen = Config {
+            storage: vec!["/home".into()],
+            ..Default::default()
+        };
+        let mut crowded = sample();
+        let system = &mut crowded.controller["filesystems"][1];
+        system["available_bytes"] = json!(1024f64.powi(4) * 0.04);
+        let text = show(Some(&crowded), &chosen, Scope::All, (1001, "alice"), 100);
+        assert!(text.contains("[DISK 96%]"), "{text}");
+        assert!(text.contains("▲ / is 96% full (41.0G left)"), "{text}");
+        let system = &mut crowded.controller["filesystems"][1];
+        system["available_bytes"] = json!(1024f64.powi(4));
+        system["files_total"] = json!(100);
+        system["files_available"] = json!(10);
+        for width in 16..=90 {
+            let text = show(Some(&crowded), &chosen, Scope::All, (1001, "alice"), width);
+            assert!(text.lines().all(|line| line.width() <= width), "{text}");
+        }
+        let text = show(Some(&crowded), &chosen, Scope::All, (1001, "alice"), 100);
+        assert!(
+            text.contains("▲ / is 90% full by number of files"),
+            "{text}"
+        );
         // A per-job request leaves gpu_count empty; the allocation still counts.
         for job in &mut data.jobs {
             job.gpu_count = 0;

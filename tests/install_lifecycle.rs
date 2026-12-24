@@ -12,6 +12,7 @@ const NAMES: &[&str] = &[
     "chkgpu",
     "chkfail",
     "chkqueue",
+    "chkthread",
     "sgpu-install",
 ];
 fn source() -> PathBuf {

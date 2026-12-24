@@ -34,8 +34,11 @@ pub(crate) const BINARIES: &[&str] = &[
     "chkgpu",
     "chkfail",
     "chkqueue",
+    "chkthread",
     "sgpu-install",
 ];
+/// Commands sites often already provide themselves; theirs stay in place.
+const YIELDING: &[&str] = &["chkthread"];
 // Only public, implemented settings may enter the world-readable unit.
 const PUBLIC_ENV: &[&str] = &[
     "AGENT_RUNTIME_DIR",
@@ -817,6 +820,14 @@ fn path_links_in(bin: &Path, prefix: &Path, transaction: &mut Transaction) -> Re
             && (!(st.file_type().is_symlink() && fs::read_link(&path)?.starts_with(prefix))
                 && installed_prefix(&path, name).is_none())
         {
+            if YIELDING.contains(name) {
+                println!(
+                    "Kept the existing {}; the sgpu version is {}.",
+                    path.display(),
+                    prefix.join("bin").join(name).display()
+                );
+                continue;
+            }
             return Err(format!("refusing to replace unrelated {}", path.display()).into());
         }
         transaction.link(&path, &prefix.join("bin").join(name))?;
@@ -1486,8 +1497,13 @@ mod tests {
             br#"{"version":1,"roles":["node"]}"#,
         );
         symlink(old.join("bin/sgpu"), public.join("sgpu")).unwrap();
+        write_owned(&public.join("chkthread"), b"#!/bin/sh\n# site tool\n");
         let mut transaction = Transaction::default();
         path_links_in(&public, &new, &mut transaction).unwrap();
+        assert_eq!(
+            fs::read(public.join("chkthread")).unwrap(),
+            b"#!/bin/sh\n# site tool\n"
+        );
         assert_eq!(
             fs::read_link(public.join("sgpu")).unwrap(),
             new.join("bin/sgpu")

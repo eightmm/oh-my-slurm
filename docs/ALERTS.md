@@ -65,9 +65,10 @@ by other users. Keep mode 0600 for credentials.
 | `dm_users` | `{}` | `{"login": "U012AB..."}` Slack member ids — alerts about a user's own jobs are also DMed to them |
 | `free_gpus_min` | `0` | Notify when free-GPU count reaches N (`0` = off) |
 | `mem_fair_factor` | `0` | RAM-hog alerts: a job's **requested** RAM exceeds factor × its node-local GPU fair share (node RAM × node job GPUs ÷ node GPUs). `1.0` = strict, `0` = off. Allocation-based — catches greedy `--mem` before the memory is even touched; silent on clusters where jobs don't request memory |
+| `disk_alert_pct` | `85` | A local or network filesystem mounted on the controller has used ≥ N % of its space or file slots; a separate alert follows at 95 % (`0` = off) |
 
 Repeated conditions are debounced (30 min for events, 6 h for standing
-conditions like waste/temp/ECC). Node-health alerts follow validated Slurm
+conditions like waste/temp/ECC/disk). Node-health alerts follow validated Slurm
 state for all nodes. Collection-loss alerts apply to GPU publishers. Scheduler
 failure does not infer node outages or finished jobs.
 
@@ -105,6 +106,9 @@ failure does not infer node outages or finished jobs.
 - **RAM over fair share** (`mem_fair_factor`): a running GPU job requests
   more memory than factor × its node-local share; posted to the channel and DMed
   to the owner, re-alerted every 6 h while it persists.
+- **Disk filling up / almost full** (`disk_alert_pct`): judged from the
+  controller's own filesystem sample, so it also works while Slurm is down.
+  File slots count too: many small files can fill a disk that has free space.
 - **Pending stuck:** a job waiting on the *scheduler* (`Resources`,
   `Priority`, …) for `pending_alert_hours`. Holds, dependencies and
   begin-times are the user's own doing and never alert.
