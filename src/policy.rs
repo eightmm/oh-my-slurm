@@ -1,7 +1,7 @@
 //! Slow-changing scheduler policy and per-account failure counts for login views.
 use crate::{
     Result, failures,
-    model::{Failures, Partition, Policy, Qos},
+    model::{AccountLimits, Failures, Partition, Policy, Qos},
     process::{self, Program},
     runtime, scheduler,
 };
@@ -111,32 +111,77 @@ fn parse_qos(raw: &str) -> Vec<Qos> {
 fn parse_failures(raw: &str) -> Vec<Failures> {
     let mut users = BTreeMap::<i64, Failures>::new();
     for line in raw.lines() {
-        let fields: Vec<_> = line.split('|').map(str::trim).collect();
-        let [jobid, uid, state, exit, end] = fields.as_slice() else {
+        // The name comes last because it may itself contain a separator.
+        let fields: Vec<_> = line.splitn(6, '|').map(str::trim).collect();
+        let [jobid, uid, state, exit, end, name] = fields.as_slice() else {
             continue;
         };
         let (Ok(uid), Some(outcome), Some(ended)) = (
             uid.parse::<u32>(),
-            failures::outcome(state, exit),
+            failures::outcome(state, exit)
+                .or_else(|| (*state == "COMPLETED").then(|| "COMPLETED".into())),
             failures::utc_timestamp(end),
         ) else {
             continue;
         };
-        if matches!(outcome.as_str(), "CANCELLED" | "PREEMPTED") || !scheduler::valid_job_id(jobid)
-        {
+        if !scheduler::valid_job_id(jobid) {
             continue;
         }
         let ended = ended as f64;
         let entry = users.entry(i64::from(uid)).or_default();
         entry.uid = i64::from(uid);
+        *entry.outcomes.entry(outcome.clone()).or_default() += 1;
+        if matches!(outcome.as_str(), "COMPLETED" | "CANCELLED" | "PREEMPTED") {
+            continue;
+        }
         entry.count += 1;
         if ended >= entry.ended {
             entry.ended = ended;
             entry.jobid = (*jobid).into();
+            entry.name = name.chars().take(64).collect();
             entry.outcome = outcome;
         }
     }
     users.into_values().collect()
+}
+
+/// An account whose associations disagree is left out: its limit depends on the job.
+fn parse_limits(raw: &str) -> Vec<AccountLimits> {
+    let mut users = BTreeMap::<String, Option<AccountLimits>>::new();
+    for line in raw.lines() {
+        let fields: Vec<_> = line.split('|').map(str::trim).collect();
+        let [user, per_job, total, jobs, submit, ..] = fields.as_slice() else {
+            continue;
+        };
+        if user.is_empty() {
+            continue;
+        }
+        let row = AccountLimits {
+            user: (*user).into(),
+            per_job: (*per_job).into(),
+            total: (*total).into(),
+            max_jobs: jobs.parse().unwrap_or(0),
+            max_submit: submit.parse().unwrap_or(0),
+        };
+        users
+            .entry(row.user.clone())
+            .and_modify(|old| {
+                if old.as_ref() != Some(&row) {
+                    *old = None;
+                }
+            })
+            .or_insert(Some(row));
+    }
+    users
+        .into_values()
+        .flatten()
+        .filter(|row| {
+            !row.per_job.is_empty()
+                || !row.total.is_empty()
+                || row.max_jobs > 0
+                || row.max_submit > 0
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,11 +198,11 @@ fn setting(raw: &str, name: &str) -> Option<String> {
         .map(|(_, value)| value.trim().to_string())
 }
 
-fn hides_jobs(private: &str) -> bool {
+fn hides(private: &str, kinds: &[&str]) -> bool {
     private
         .to_ascii_lowercase()
         .split(',')
-        .any(|v| matches!(v.trim(), "jobs" | "all"))
+        .any(|v| v.trim() == "all" || kinds.contains(&v.trim()))
 }
 
 fn parse_settings(raw: &str) -> Option<Settings> {
@@ -165,15 +210,15 @@ fn parse_settings(raw: &str) -> Option<Settings> {
         memory_scheduled: setting(raw, "SelectTypeParameters")?
             .to_ascii_lowercase()
             .contains("memory"),
-        private_jobs: hides_jobs(&setting(raw, "PrivateData")?),
+        private_jobs: hides(&setting(raw, "PrivateData")?, &["jobs"]),
         defaults: gpu_defaults(setting(raw, "JobDefaults").as_ref()),
     })
 }
 
-/// slurmdbd has its own PrivateData, which is the one `sacct` obeys.
-fn accounting_hides_jobs(raw: &str) -> Option<bool> {
+/// slurmdbd has its own PrivateData, which `sacct` and `sacctmgr` obey.
+fn accounting_private(raw: &str) -> Option<String> {
     let (_, daemon) = raw.split_once("SlurmDBD configuration")?;
-    setting(daemon, "PrivateData").map(|v| hides_jobs(&v))
+    setting(daemon, "PrivateData")
 }
 
 struct Update {
@@ -182,6 +227,8 @@ struct Update {
     partitions: Result<Vec<Partition>>,
     qos: Result<Vec<Qos>>,
     failures: Result<Vec<Failures>>,
+    limits_hidden: Option<bool>,
+    limits: Result<Vec<AccountLimits>>,
 }
 
 fn collect() -> Update {
@@ -207,14 +254,18 @@ fn collect() -> Update {
         .and_then(|raw| parse_settings(&raw));
     // The snapshot is world-readable; do not reveal what Slurm keeps private.
     // Both daemons must be known to show jobs to everyone.
+    let private = query(Program::Sacctmgr, &["-n", "show", "configuration"])
+        .ok()
+        .and_then(|raw| accounting_private(&raw));
     let hidden = if settings.is_some_and(|s| s.private_jobs) {
         Some(true)
     } else {
-        query(Program::Sacctmgr, &["-n", "show", "configuration"])
-            .ok()
-            .and_then(|raw| accounting_hides_jobs(&raw))
+        private
+            .as_ref()
+            .map(|v| hides(v, &["jobs"]))
             .filter(|_| settings.is_some())
     };
+    let limits_hidden = private.as_ref().map(|v| hides(v, &["users", "accounts"]));
     Update {
         settings,
         hidden,
@@ -238,7 +289,7 @@ fn collect() -> Update {
                     "-X",
                     "--noheader",
                     "--parsable2",
-                    "--format=JobID%256,UID,State%64,ExitCode,End",
+                    "--format=JobID%256,UID,State%64,ExitCode,End,JobName",
                     "-S",
                     &since,
                 ],
@@ -246,6 +297,21 @@ fn collect() -> Update {
             .map(|raw| parse_failures(&raw))
         } else {
             Err("job data is private or its visibility is unknown".into())
+        },
+        limits_hidden,
+        limits: if limits_hidden == Some(false) {
+            query(
+                Program::Sacctmgr,
+                &[
+                    "-nP",
+                    "show",
+                    "assoc",
+                    "format=User,MaxTRES,GrpTRES,MaxJobs,MaxSubmit",
+                ],
+            )
+            .map(|raw| parse_limits(&raw))
+        } else {
+            Err("account data is private or its visibility is unknown".into())
         },
     }
 }
@@ -268,6 +334,11 @@ fn merge(policy: &mut Policy, update: Update, now: f64) {
     }
     if let Ok(qos) = update.qos {
         policy.qos = qos;
+    }
+    if update.limits_hidden == Some(true) {
+        policy.limits.clear();
+    } else if let Ok(limits) = update.limits {
+        policy.limits = limits;
     }
     if let Ok(failures) = update.failures {
         policy.failures = failures;
@@ -357,7 +428,7 @@ mod tests {
     #[test]
     fn failures_count_per_account_without_cancellations_and_keep_the_latest() {
         let rows = parse_failures(
-            "1|7|FAILED|1:0|2026-11-16T01:00:00\n2_1|7|OUT_OF_MEMORY|0:125|2026-11-16T03:00:00\n3|7|CANCELLED by 7|0:0|2026-11-16T04:00:00\n4|7|COMPLETED|0:0|2026-11-16T05:00:00\n5|8|TIMEOUT|0:0|2026-11-16T01:00:00\n6|7|FAILED|1:0|Unknown\nbad|line",
+            "1|7|FAILED|1:0|2026-11-16T01:00:00|a\n2_1|7|OUT_OF_MEMORY|0:125|2026-11-16T03:00:00|fold|x\n3|7|CANCELLED by 7|0:0|2026-11-16T04:00:00|a\n4|7|COMPLETED|0:0|2026-11-16T05:00:00|a\n5|8|TIMEOUT|0:0|2026-11-16T01:00:00|b\n6|7|FAILED|1:0|Unknown|a\n7|7|RUNNING|0:0|Unknown|a\nbad|line",
         );
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].uid, rows[0].count), (7, 2));
@@ -366,6 +437,20 @@ mod tests {
             ("2_1", "OUT_OF_MEMORY")
         );
         assert_eq!((rows[1].uid, rows[1].count), (8, 1));
+        assert_eq!(rows[0].name, "fold|x");
+        assert_eq!(rows[0].outcomes["COMPLETED"], 1);
+        assert_eq!(rows[0].outcomes["CANCELLED"], 1);
+        assert_eq!(rows[0].outcomes.values().sum::<u32>(), 4);
+    }
+
+    #[test]
+    fn account_limits_skip_unlimited_and_ambiguous_accounts() {
+        let rows = parse_limits(
+            "|cpu=1||1|1\na|cpu=48,gres/gpu=8|cpu=100|30|100\na|cpu=48,gres/gpu=8|cpu=100|30|100\nb||||\nc|cpu=1|||\nc|cpu=2|||",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].user.as_str(), rows[0].max_submit), ("a", 100));
+        assert!(hides("accounts", &["users", "accounts"]) && hides("ALL", &["users"]));
     }
 
     #[test]
@@ -374,6 +459,8 @@ mod tests {
         let update = |ok: bool| Update {
             settings: None,
             hidden: None,
+            limits_hidden: None,
+            limits: Err("down".into()),
             partitions: if ok {
                 Ok(vec![Partition::default()])
             } else {
@@ -399,11 +486,16 @@ mod tests {
         private.settings = parse_settings(
             "Configuration data\nPrivateData             = none\nSelectTypeParameters    = CR_CORE\n",
         );
-        private.hidden = accounting_hides_jobs(
-            "PrivateData = none\nSlurmDBD configuration:\nPrivateData            = jobs,usage\n",
-        );
+        policy.limits.push(AccountLimits::default());
+        let hidden = accounting_private(
+            "PrivateData = none\nSlurmDBD configuration:\nPrivateData            = jobs,users\n",
+        )
+        .unwrap();
+        private.hidden = Some(hides(&hidden, &["jobs"]));
+        private.limits_hidden = Some(hides(&hidden, &["users", "accounts"]));
         merge(&mut policy, private, 2100.0);
         assert!(!policy.memory_scheduled && policy.failures_observed_at == 0.0);
+        assert!(policy.limits.is_empty());
         assert_eq!(
             parse_settings(
                 "PrivateData = none\nSelectTypeParameters = CR_CORE_MEMORY\nJobDefaults = DefCpuPerGPU=8,DefMemPerGPU=60000"
@@ -417,8 +509,8 @@ mod tests {
                 },
             })
         );
-        assert_eq!(accounting_hides_jobs("PrivateData = none"), None);
-        assert!(hides_jobs("accounts,jobs") && !hides_jobs("none"));
+        assert_eq!(accounting_private("PrivateData = none"), None);
+        assert!(hides("accounts,jobs", &["jobs"]) && !hides("none", &["jobs"]));
         assert_eq!(parse_settings("PrivateData = none"), None);
         assert!(!Policy::default().fresh(0.0) && !Policy::default().failures_fresh(0.0));
     }

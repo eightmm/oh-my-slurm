@@ -74,7 +74,7 @@ sgpu usage 7 --daily    # GPU/CPU/RAM 사용량
 sgpu fit 1 --nodes 2    # 다중 노드 적합성 (--cpu-only: CPU 전용)
 sgpu logs 12345 -e -f   # stderr 따라가기 (종료 작업 WorkDir 폴백 지원)
 sgpu doctor             # 수집·PID·공유 디렉터리 상태 진단
-sgpu welcome            # 게시된 데이터로 짧은 로그인 요약
+sgpu welcome            # 게시된 데이터로 전체 접속 화면
 sgpu guide              # 파티션, 제한, 제출 예시와 서버 규칙
 ```
 

@@ -8,7 +8,17 @@ use std::{
 };
 
 const HOOK: &str = "sgpu-login.sh";
-const STARTER: &str = "{\n  \"title\": \"\",\n  \"hints\": [],\n  \"rules\": [],\n  \"submit\": [],\n  \"contact\": \"\"\n}\n";
+const STARTER: &str = r#"{
+  "title": "",
+  "storage": [],
+  "usage_ranking": true,
+  "submit": [],
+  "hints": [],
+  "rules": [],
+  "notice_file": "/etc/sgpu/notice",
+  "contact": ""
+}
+"#;
 
 pub struct Paths {
     pub profile: PathBuf,
@@ -197,7 +207,7 @@ fn public_config(directory: &Path) -> Result<()> {
     if fs::symlink_metadata(&settings).is_err() {
         runtime::atomic_write(&settings, STARTER.as_bytes(), 0o644, true)?;
         println!(
-            "Created {}: add site rules, submit notes and contact for sgpu guide.",
+            "Created {}: add site rules, submit notes and contact for the login screen.",
             settings.display()
         );
     }

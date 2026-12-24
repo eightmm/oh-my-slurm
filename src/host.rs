@@ -455,6 +455,27 @@ pub fn mount_fstype(path: &std::path::Path) -> Option<(String, String, bool)> {
         (mount, fstype, shared)
     })
 }
+/// The whole disk behind a filesystem, as named in `disks`; none for RAID or network.
+fn disk_name(block: &Path, dev: u64) -> Option<String> {
+    let id = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let mut path = std::fs::canonicalize(block.join(id)).ok()?;
+    for _ in 0..8 {
+        if path.join("partition").exists() {
+            path = path.parent()?.to_path_buf();
+        }
+        let mut below = std::fs::read_dir(path.join("slaves"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        match (below.next(), below.next()) {
+            (None, _) => return path.file_name()?.to_str().map(str::to_string),
+            (Some(only), None) => path = std::fs::canonicalize(only.path()).ok()?,
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub fn storage(users: &BTreeMap<String, u32>) -> Value {
     let mut users = users.clone();
     let mut truncated = users.len() > 128;
@@ -546,7 +567,7 @@ pub fn storage(users: &BTreeMap<String, u32>) -> Value {
                 }
             }
         }
-        out.push(json!({"mount":mount,"filesystem":p[2],"total_bytes":stats.f_blocks as f64*stats.f_frsize as f64,"used_bytes":stats.f_blocks.saturating_sub(stats.f_bfree) as f64*stats.f_frsize as f64,"available_bytes":stats.f_bavail as f64*stats.f_frsize as f64,"files_total":stats.f_files,"files_free":stats.f_ffree,"files_available":stats.f_favail,"quotas":quotas}));
+        out.push(json!({"mount":mount,"filesystem":p[2],"disk":disk_name(Path::new("/sys/dev/block"), st.dev()),"total_bytes":stats.f_blocks as f64*stats.f_frsize as f64,"used_bytes":stats.f_blocks.saturating_sub(stats.f_bfree) as f64*stats.f_frsize as f64,"available_bytes":stats.f_bavail as f64*stats.f_frsize as f64,"files_total":stats.f_files,"files_free":stats.f_ffree,"files_available":stats.f_favail,"quotas":quotas}));
     }
     json!({"filesystems":out,"truncated":truncated,"accounts":users.len().min(128)})
 }
@@ -554,6 +575,30 @@ pub fn storage(users: &BTreeMap<String, u32>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn filesystems_name_their_whole_disk_unless_it_is_a_raid() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let path = tmp.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let (block, part, lvm, raid) = (dir("block"), dir("sda/sda1"), dir("dm-0"), dir("md0"));
+        std::fs::write(part.join("partition"), "1").unwrap();
+        dir("sda/slaves");
+        symlink(&part, dir("dm-0/slaves").join("sda1")).unwrap();
+        for disk in ["sda", "sdb"] {
+            symlink(dir(disk), dir("md0/slaves").join(disk)).unwrap();
+        }
+        for (id, path) in [("8:1", &part), ("253:0", &lvm), ("9:0", &raid)] {
+            symlink(path, block.join(id)).unwrap();
+        }
+        let name = |major, minor| disk_name(&block, libc::makedev(major, minor));
+        assert_eq!(name(8, 1).as_deref(), Some("sda"));
+        assert_eq!(name(253, 0).as_deref(), Some("sda"));
+        assert_eq!((name(9, 0), name(0, 59)), (None, None));
+    }
     #[test]
     fn disk_latency_busy_and_queue_have_independent_counter_baselines() {
         let tmp = tempfile::tempdir().unwrap();

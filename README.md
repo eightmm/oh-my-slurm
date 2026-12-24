@@ -74,7 +74,7 @@ sgpu usage 7 --daily    # GPU/CPU/RAM usage
 sgpu fit 1 --nodes 2    # Multi-node fit (--cpu-only for CPU jobs)
 sgpu logs 12345 -e -f   # Follow stderr (with finished-job WorkDir fallback)
 sgpu doctor             # Collection, PID, and shared-dir checks
-sgpu welcome            # Short login overview, published data only
+sgpu welcome            # Full login screen, published data only
 sgpu guide              # Partitions, limits, submit examples and site rules
 ```
 
