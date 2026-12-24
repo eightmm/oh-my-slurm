@@ -383,7 +383,19 @@ pub fn read_regular(
 }
 
 pub fn read_snapshot(max_age: Option<f64>) -> Result<Snapshot> {
+    load_snapshot(max_age, false)
+}
+
+/// For automatic display at login: another account's file is never shown.
+pub fn read_trusted_snapshot(max_age: Option<f64>) -> Result<Snapshot> {
+    load_snapshot(max_age, true)
+}
+
+fn load_snapshot(max_age: Option<f64>, trusted: bool) -> Result<Snapshot> {
     let (bytes, st) = read_regular(&data_dir().join("data.json"), 64 * 1024 * 1024, None)?;
+    if trusted && st.uid() != 0 && st.uid() != euid() {
+        return Err("collector snapshot belongs to another account".into());
+    }
     let age = now() - st.mtime() as f64 - st.mtime_nsec() as f64 / 1e9;
     if max_age.is_some_and(|max| age > max || age < -5.0) {
         return Err("collector snapshot is stale".into());

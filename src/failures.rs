@@ -32,7 +32,7 @@ pub struct Report {
     pub unknown_end: usize,
 }
 
-fn outcome(state: &str, exit: &str) -> Option<String> {
+pub(crate) fn outcome(state: &str, exit: &str) -> Option<String> {
     let state = state
         .split_whitespace()
         .next()
@@ -53,7 +53,7 @@ fn outcome(state: &str, exit: &str) -> Option<String> {
     }
 }
 
-fn utc_timestamp(value: &str) -> Option<i64> {
+pub(crate) fn utc_timestamp(value: &str) -> Option<i64> {
     NaiveDateTime::parse_from_str(value.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S")
         .ok()
         .map(|value| value.and_utc().timestamp())

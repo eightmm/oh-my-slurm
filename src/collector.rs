@@ -874,6 +874,7 @@ pub fn run(args: Args) -> Result<()> {
     let mut collector = Collector::new(config.clone());
     let mut controller = crate::host::Sampler::default();
     let mut storage = StoragePump::new();
+    let mut policy = crate::policy::Pump::default();
     let mut mirror = crate::logs::Mirror::new(&config.state, config.share_logs)?;
     let mut scripts = crate::batch::Fetcher::new(config.share_scripts);
     let mut notifier = crate::notify::Notifier::new(&config.state)?;
@@ -939,6 +940,12 @@ pub fn run(args: Args) -> Result<()> {
         snapshot.controller["filesystems"] = storage.value["filesystems"].clone();
         snapshot.controller["storage_truncated"] = storage.value["truncated"].clone();
         snapshot.controller["storage_observed_at"] = json!(storage.observed_at);
+        snapshot.policy = if args.once {
+            crate::policy::sample()
+        } else {
+            policy.poll(monotonic);
+            policy.value.clone()
+        };
         scripts.update(&mut snapshot.jobs, snapshot.errors.is_empty());
         phases.insert("collect", cycle.elapsed().as_secs_f64());
         let start = Instant::now();

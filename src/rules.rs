@@ -1,5 +1,5 @@
 use crate::{
-    model::{Gpu, Job, Node, PendingJob, json_number, number},
+    model::{Gpu, Job, Node, Partition, PendingJob, Policy, json_number, number},
     runtime, scheduler,
 };
 use chrono::{Local, NaiveDateTime, TimeZone};
@@ -58,6 +58,22 @@ pub fn schedulable(node: &Node) -> bool {
         && !["down", "drain", "fail", "maint", "unknown"]
             .iter()
             .any(|s| node.state.to_lowercase().contains(s))
+}
+
+/// Scheduler state only: true when Slurm may place new work on the node.
+pub fn accepting(state: &str) -> bool {
+    let state = state.to_ascii_lowercase();
+    !state.contains('*')
+        && ![
+            "down", "drain", "fail", "maint", "reserv", "power", "reboot", "unknown",
+        ]
+        .iter()
+        .any(|flag| state.contains(flag))
+        && matches!(
+            // `mixed-` is planned by backfill: free by allocation, like `planned`.
+            state.split('+').next().unwrap_or("").trim_end_matches('-'),
+            "idle" | "mix" | "mixed" | "alloc" | "allocated" | "planned"
+        )
 }
 
 pub fn telemetry_fresh(stamp: f64, now: f64) -> bool {
@@ -323,6 +339,303 @@ pub fn resource_summary(job: &Job, nodes: &[Node], now: f64) -> BTreeMap<String,
     out
 }
 
+/// Whether a Slurm GRES type names this driver product: `6000pro_maxq` matches
+/// `RTX PRO 6000 ... Max-Q`, but `a100` must not match `NVIDIA H100`.
+pub fn model_matches(label: &str, product: &str) -> bool {
+    let normalize = |value: &str| {
+        value
+            .to_lowercase()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+    };
+    let product = normalize(product);
+    if product.contains(&normalize(label)) {
+        return true;
+    }
+    let mut words = vec![String::new()];
+    for c in label.to_lowercase().chars() {
+        let word = words.last_mut().unwrap();
+        if !c.is_ascii_alphanumeric() {
+            words.push(String::new());
+        } else if c.is_ascii_alphabetic()
+            && !word.is_empty()
+            && word.chars().all(|p| p.is_ascii_digit())
+        {
+            words.push(c.into());
+        } else {
+            word.push(c);
+        }
+    }
+    words.retain(|word| !word.is_empty());
+    words.len() > 1 && words.iter().all(|word| product.contains(word.as_str()))
+}
+
+/// GPU counts by GRES type; untyped GPUs use an empty type.
+pub fn typed_gpus(gres: &str) -> BTreeMap<String, u32> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(?:^|,)gpu(?::(\(null\)|[^,:()]+))?:([0-9]+)(?:[(,]|$)").unwrap()
+    });
+    // Drop `(S:0-1)` / `(IDX:0,2)` groups first; their commas are not separators.
+    let mut plain = String::new();
+    let mut rest = gres;
+    while let Some(start) = rest.find('(') {
+        if rest[start..].starts_with("(null)") {
+            plain.push_str(&rest[..start + 6]);
+            rest = &rest[start + 6..];
+            continue;
+        }
+        plain.push_str(&rest[..start]);
+        rest = rest[start..]
+            .find(')')
+            .map_or("", |end| &rest[start + end + 1..]);
+    }
+    plain.push_str(rest);
+    let mut out = BTreeMap::new();
+    for part in plain.split(',') {
+        if let Some(found) = re.captures(part)
+            && let Ok(count) = found[2].parse::<u32>()
+        {
+            let kind = found.get(1).map_or("", |m| m.as_str());
+            *out.entry(if kind == "(null)" { "" } else { kind }.to_string())
+                .or_default() += count;
+        }
+    }
+    out
+}
+
+fn member(node: &Node, partition: &Partition) -> bool {
+    node.partition.split(',').any(|name| name == partition.name)
+}
+
+/// Partitions that hand out a node's GPUs. A node can also sit in a CPU-only
+/// partition, recognizable by lacking the per-GPU defaults another one sets.
+fn gpu_partitions<'a>(node: &Node, partitions: &'a [Partition]) -> Vec<&'a Partition> {
+    if typed_gpus(&node.gres).is_empty() {
+        return Vec::new();
+    }
+    let defaults = |p: &Partition| p.cpus_per_gpu > 0 || p.mem_per_gpu > 0;
+    let mut found: Vec<_> = partitions.iter().filter(|p| member(node, p)).collect();
+    if found.iter().any(|p| defaults(p)) {
+        found.retain(|p| defaults(p));
+    }
+    found
+}
+
+/// One partition per node, so shared nodes are counted once.
+fn gpu_partition<'a>(
+    node: &Node,
+    nodes: &[Node],
+    partitions: &'a [Partition],
+) -> Option<&'a Partition> {
+    gpu_partitions(node, partitions)
+        .into_iter()
+        .min_by_key(|p| {
+            (
+                p.state != "UP",
+                p.restricted,
+                // Without defaults, prefer a partition made of GPU nodes only.
+                nodes
+                    .iter()
+                    .any(|n| member(n, p) && typed_gpus(&n.gres).is_empty()),
+                !p.is_default,
+            )
+        })
+}
+
+pub fn cpu_only(partition: &Partition, nodes: &[Node], partitions: &[Partition]) -> bool {
+    let mut members = nodes.iter().filter(|n| member(n, partition)).peekable();
+    members.peek().is_some()
+        && !members.any(|n| {
+            gpu_partitions(n, partitions)
+                .iter()
+                .any(|p| p.name == partition.name)
+        })
+}
+
+fn vram_gib(node: &Node, model: &str) -> Option<u32> {
+    let mib = node
+        .gpus
+        .iter()
+        .filter(|gpu| !model.is_empty() && model_matches(model, &gpu.name))
+        .filter_map(|gpu| number(&gpu.mem_total))
+        .fold(0.0, f64::max);
+    (mib > 0.0).then(|| (mib / 1024.0).round() as u32)
+}
+
+/// Every GPU a partition can hand out, including nodes it shares with others.
+pub fn partition_gpus(
+    partition: &Partition,
+    nodes: &[Node],
+    partitions: &[Partition],
+) -> BTreeMap<String, (u32, Option<u32>)> {
+    let mut out = BTreeMap::<String, (u32, Option<u32>)>::new();
+    for node in nodes {
+        if gpu_partitions(node, partitions)
+            .iter()
+            .any(|p| p.name == partition.name)
+        {
+            for (model, count) in typed_gpus(&node.gres) {
+                let row = out.entry(model.clone()).or_default();
+                row.0 += count;
+                row.1 = row.1.max(vram_gib(node, &model));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Startable {
+    pub model: String,
+    pub partition: String,
+    pub restricted: bool,
+    pub total: u32,
+    pub free: u32,
+    pub vram_gib: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CpuFree {
+    pub partition: String,
+    pub total: u32,
+    pub free: u32,
+    pub per_node: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Capacity {
+    pub gpus: Vec<Startable>,
+    pub cpus: Vec<CpuFree>,
+    /// Idle GPUs whose node lacks the CPUs or RAM each GPU brings along.
+    pub blocked: BTreeMap<String, u32>,
+    /// Mixed-model nodes whose rows draw on one CPU/RAM budget: total that fits.
+    pub shared: BTreeMap<String, u32>,
+    pub unknown: Vec<String>,
+}
+
+/// Unallocated capacity that fits the partition's per-GPU CPU/RAM defaults now.
+/// Based on Slurm allocations alone; priority and limits can still hold a job.
+pub fn capacity(nodes: &[Node], policy: &Policy) -> Capacity {
+    let partitions = policy.partitions.as_slice();
+    let mut out = Capacity::default();
+    let mut gpus = BTreeMap::<(String, String), Startable>::new();
+    let spare = |total: &str, used: &str| {
+        number(total)
+            .zip(number(used))
+            .map(|(total, used)| (total - used).max(0.0) as u64)
+    };
+    for node in nodes {
+        let accepting = accepting(&node.state);
+        let current = node.scheduler_available && node.scheduler_age_sec <= 30.0;
+        // Slurm withholds specialized cores and MemSpecLimit from jobs.
+        let size = number(&node.cpus_usable).map_or(&node.cpus, |_| &node.cpus_usable);
+        let cpus = spare(size, &node.cpu_alloc);
+        if let Some(partition) = gpu_partition(node, nodes, partitions) {
+            let used = typed_gpus(&node.gres_used);
+            let reserved = number(&node.mem_reserved).unwrap_or(0.0).max(0.0) as u64;
+            let memory = spare(&node.scheduler_mem_total, &node.mem_alloc)
+                .map(|free| free.saturating_sub(reserved));
+            let mem_per_gpu = if policy.memory_scheduled {
+                partition.mem_per_gpu
+            } else {
+                0
+            };
+            let known = current
+                && !node.gres_used.is_empty()
+                && cpus.is_some()
+                && (mem_per_gpu == 0 || memory.is_some());
+            if accepting && !known {
+                out.unknown.push(node.name.clone());
+            }
+            let fits = if !accepting || !known || partition.state != "UP" {
+                0
+            } else {
+                let by_cpu = cpus.unwrap_or(0) / u64::from(partition.cpus_per_gpu.max(1));
+                let by_mem = memory
+                    .unwrap_or(0)
+                    .checked_div(mem_per_gpu)
+                    .unwrap_or(u64::MAX);
+                by_cpu.min(by_mem).min(u64::from(u32::MAX)) as u32
+            };
+            let (mut offered, mut blocked) = (0, 0);
+            for (model, total) in typed_gpus(&node.gres) {
+                let free = total.saturating_sub(used.get(&model).copied().unwrap_or(0));
+                offered += free.min(fits);
+                blocked += free - free.min(fits);
+                let row = gpus
+                    .entry((model.clone(), partition.name.clone()))
+                    .or_insert_with(|| Startable {
+                        model: model.clone(),
+                        partition: partition.name.clone(),
+                        restricted: partition.restricted,
+                        ..Default::default()
+                    });
+                row.total += total;
+                row.free += free.min(fits);
+                row.vram_gib = row.vram_gib.max(vram_gib(node, &model));
+            }
+            if accepting && known && partition.state == "UP" {
+                if blocked > 0 {
+                    out.blocked.insert(node.name.clone(), blocked);
+                }
+                if offered > fits {
+                    out.shared.insert(node.name.clone(), fits);
+                }
+            }
+        }
+    }
+    for partition in partitions
+        .iter()
+        .filter(|p| p.state == "UP" && cpu_only(p, nodes, partitions))
+    {
+        let members = nodes.iter().filter(|n| member(n, partition));
+        let mut row = CpuFree {
+            partition: partition.name.clone(),
+            per_node: partition.max_cpus_per_node,
+            ..Default::default()
+        };
+        let mut known = true;
+        for node in members {
+            let Some(size) = number(&node.cpus).map(|v| v as u32) else {
+                known = false;
+                continue;
+            };
+            let cap = if partition.max_cpus_per_node > 0 {
+                partition.max_cpus_per_node.min(size)
+            } else {
+                size
+            };
+            row.total += cap;
+            if !accepting(&node.state) {
+                continue;
+            }
+            let usable = number(&node.cpus_usable).map_or(&node.cpus, |_| &node.cpus_usable);
+            let Some(idle) = spare(usable, &node.cpu_alloc)
+                .filter(|_| node.scheduler_available && node.scheduler_age_sec <= 30.0)
+            else {
+                known = false;
+                continue;
+            };
+            let used: u32 = node
+                .jobs
+                .iter()
+                .filter(|job| job.partition == partition.name)
+                .map(|job| job.cpu_count)
+                .sum();
+            row.free += cap.saturating_sub(used).min(idle as u32);
+        }
+        if known {
+            out.cpus.push(row);
+        }
+    }
+    out.gpus = gpus.into_values().collect();
+    out.gpus
+        .sort_by(|a, b| b.free.cmp(&a.free).then_with(|| a.model.cmp(&b.model)));
+    out
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FitResult {
     pub node: String,
@@ -374,6 +687,7 @@ pub fn fit(
                     let model_ok = wanted_model.is_empty()
                         || if !gpu.name.is_empty() {
                             normalize(&gpu.name).contains(&wanted_model)
+                                || gres_matches_model && model_matches(model, &gpu.name)
                         } else {
                             gres_matches_model
                         };
@@ -467,6 +781,146 @@ mod tests {
         node.gpus[0].util = "NaN".into();
         assert_eq!(classes(&node, 100.0), [Class::Unknown]);
     }
+    #[test]
+    fn gres_types_and_product_names_are_matched_without_false_models() {
+        assert_eq!(
+            typed_gpus("gpu:h100:1(IDX:0),gpu:6000pro_maxq:3(IDX:1,3-4),shard:9"),
+            BTreeMap::from([("h100".into(), 1), ("6000pro_maxq".into(), 3)])
+        );
+        assert_eq!(
+            typed_gpus("gpu:4(S:0-1)"),
+            BTreeMap::from([(String::new(), 4)])
+        );
+        assert_eq!(
+            typed_gpus("gpu:(null):0(IDX:N/A)"),
+            BTreeMap::from([(String::new(), 0)])
+        );
+        assert!(typed_gpus("(null)").is_empty());
+        let pro = "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition";
+        assert!(model_matches("6000pro_maxq", pro));
+        assert!(model_matches("6000ada", "NVIDIA RTX 6000 Ada Generation"));
+        assert!(model_matches("2080ti", "NVIDIA GeForce RTX 2080 Ti"));
+        assert!(!model_matches("a100", "NVIDIA H100 PCIe"));
+        assert!(!model_matches("6000ada", pro));
+    }
+
+    fn result_state(change: &dyn Fn(&mut Node), node: &Node) -> String {
+        let mut node = node.clone();
+        change(&mut node);
+        node.state
+    }
+
+    #[test]
+    fn capacity_counts_only_gpus_that_fit_cpu_and_memory_defaults() {
+        let mut policy = Policy {
+            partitions: vec![
+                Partition {
+                    name: "ada".into(),
+                    state: "UP".into(),
+                    cpus_per_gpu: 6,
+                    mem_per_gpu: 25000,
+                    ..Default::default()
+                },
+                Partition {
+                    name: "cpu".into(),
+                    state: "UP".into(),
+                    max_cpus_per_node: 16,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let node = Node {
+            name: "gpu3".into(),
+            state: "mixed".into(),
+            partition: "cpu,ada".into(),
+            cpus: "64".into(),
+            cpu_alloc: "42".into(),
+            scheduler_mem_total: "375000".into(),
+            mem_alloc: "175000".into(),
+            gres: "gpu:6000ada:8(S:0-1)".into(),
+            gres_used: "gpu:6000ada:6(IDX:0-5)".into(),
+            jobs: vec![Job {
+                partition: "cpu".into(),
+                cpu_count: 6,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let check = |change: &dyn Fn(&mut Node)| {
+            let mut node = node.clone();
+            change(&mut node);
+            capacity(&[node], &policy)
+        };
+        let free = check(&|_| ());
+        assert_eq!((free.gpus[0].free, free.gpus[0].total), (2, 8));
+        assert_eq!(free.gpus[0].partition, "ada");
+        assert!(free.blocked.is_empty() && free.unknown.is_empty());
+        assert_eq!(free.cpus.len(), 1);
+        assert_eq!((free.cpus[0].free, free.cpus[0].total), (10, 16));
+        let tight = check(&|n| n.cpu_alloc = "55".into());
+        assert_eq!((tight.gpus[0].free, tight.blocked["gpu3"]), (1, 1));
+        let full = check(&|n| n.mem_alloc = "360000".into());
+        assert_eq!((full.gpus[0].free, full.blocked["gpu3"]), (0, 2));
+        for (change, unknown) in [
+            ((|n| n.gres_used.clear()) as fn(&mut Node), true),
+            (|n| n.mem_alloc.clear(), true),
+            (|n| n.scheduler_age_sec = 31.0, true),
+            (|n| n.state = "mixed+drain".into(), false),
+            (|n| n.state = "idle*".into(), false),
+            (|n| n.mem_reserved = "190000".into(), false),
+            (|n| n.cpus_usable = "44".into(), false),
+        ] {
+            let result = check(&change);
+            assert_eq!((result.gpus[0].free, result.gpus[0].total), (0, 8));
+            assert_eq!(!result.unknown.is_empty(), unknown);
+            let withheld = !unknown && accepting(&result_state(&change, &node));
+            assert_eq!(result.blocked.is_empty(), !withheld);
+        }
+        assert_eq!(check(&|n| n.state = "mixed-".into()).gpus[0].free, 2);
+        let mixed = check(&|n| {
+            n.gres = "gpu:a:4,gpu:b:4".into();
+            n.gres_used = "gpu:a:1(IDX:0),gpu:b:1(IDX:4)".into();
+            n.cpu_alloc = "52".into();
+        });
+        assert_eq!((mixed.gpus[0].free, mixed.gpus[1].free), (2, 2));
+        assert_eq!((mixed.blocked["gpu3"], mixed.shared["gpu3"]), (2, 2));
+        // GPU partitions sharing nodes are one pool, never CPU partitions.
+        let mut overlap = policy.clone();
+        overlap.partitions.push(Partition {
+            name: "ada-long".into(),
+            ..overlap.partitions[0].clone()
+        });
+        let mut both = node.clone();
+        both.partition = "cpu,ada,ada-long".into();
+        let both = [both];
+        let pool = capacity(&both, &overlap);
+        assert_eq!((pool.gpus.len(), pool.gpus[0].total), (1, 8));
+        assert_eq!(pool.cpus.len(), 1);
+        let long = &overlap.partitions[2];
+        assert!(!cpu_only(long, &both, &overlap.partitions));
+        assert_eq!(
+            partition_gpus(long, &both, &overlap.partitions)["6000ada"].0,
+            8
+        );
+        // Without site defaults a GPU still needs one CPU, and RAM is not judged.
+        let plain = Policy {
+            partitions: vec![Partition {
+                name: "ada".into(),
+                state: "UP".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let result = capacity(std::slice::from_ref(&node), &plain);
+        assert_eq!(result.gpus[0].free, 2);
+        assert!(result.cpus.is_empty());
+        policy.memory_scheduled = false;
+        let mut node = node;
+        node.mem_alloc = "360000".into();
+        assert_eq!(capacity(&[node], &policy).gpus[0].free, 2);
+    }
+
     #[test]
     fn rogue_precedes_busy_and_duration_is_checked() {
         let gpu = Gpu {

@@ -8,7 +8,7 @@ for arg in "$@"; do
     case "$arg" in
         --no-build) BUILD=0 ;;
         -h|--help)
-            echo "usage: $0 [--no-build] [--role master|node] [--mode gpu|cpu] [--prefix PATH] [--no-service] [--local-only] [--node-user USER]"
+            echo "usage: $0 [--no-build] [--role master|node] [--mode gpu|cpu] [--prefix PATH] [--no-service] [--local-only] [--node-user USER] [--login|--no-login]"
             echo "SGPU_BIN_DIR selects prebuilt binaries. Master installs also update node publishers."
             exit 0 ;;
         *) ARGS+=("$arg") ;;

@@ -71,6 +71,8 @@ pub enum Command {
     Once,
     #[command(about = "Short login overview from published data only; never queries Slurm")]
     Welcome(crate::welcome::Options),
+    #[command(about = "Partitions, limits, submission examples, site rules and contact")]
+    Guide(crate::guide::Options),
     Doctor {
         #[arg(long)]
         json: bool,
@@ -1038,6 +1040,8 @@ pub fn doctor(json: bool) -> i32 {
             "not yet recorded"
         }
     ));
+    let login_screen = crate::login::status(&Default::default()).to_string();
+    lines.push(format!("login screen: {login_screen}"));
     let path = crate::notify::config_path();
     let cfg = crate::notify::Config::load(&path);
     lines.push(format!(
@@ -1073,6 +1077,7 @@ pub fn doctor(json: bool) -> i32 {
             "slurm": slurm_version,
             "sacct": sacct_version,
             "usage_history": usage_available,
+            "login_screen": login_screen,
             "slack": {
                 "configured": cfg.enabled(),
                 "config_path": path,
@@ -1537,6 +1542,7 @@ pub fn run(args: Args) -> Result<i32> {
         }
         Some(Command::Doctor { json }) => Ok(doctor(json)),
         Some(Command::Welcome(options)) => crate::welcome::run(options),
+        Some(Command::Guide(options)) => crate::guide::run(options),
         Some(Command::Failures(options)) => failures(options),
         Some(Command::Queue(options)) => queue(options),
         Some(Command::Explain { jobid, json }) => {

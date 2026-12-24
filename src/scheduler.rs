@@ -1224,7 +1224,17 @@ pub struct Scheduler {
     runner: Arc<dyn Runner>,
     legacy: bool,
     mem_next: f64,
-    mem: BTreeMap<String, String>,
+    mem_at: f64,
+    mem: BTreeMap<String, Allocation>,
+}
+
+/// Per-node facts that only `scontrol show node` reports.
+#[derive(Clone, Default)]
+struct Allocation {
+    mem: String,
+    gres_used: String,
+    cpus_usable: String,
+    mem_reserved: String,
 }
 
 impl Default for Scheduler {
@@ -1238,6 +1248,7 @@ impl Scheduler {
             runner,
             legacy: false,
             mem_next: 0.0,
+            mem_at: 0.0,
             mem: BTreeMap::new(),
         }
     }
@@ -1379,11 +1390,11 @@ impl Scheduler {
                 job.gpu_count = infer_gpu_count(&job.detail, 1, true);
             }
         }
-        if stamp >= self.mem_next
-            && let Ok(raw) = self
-                .runner
-                .run(Program::Scontrol, &["-o", "show", "node"], timeout)
-        {
+        let allocations = (stamp >= self.mem_next).then(|| {
+            self.runner
+                .run(Program::Scontrol, &["-o", "show", "node", "-d"], timeout)
+        });
+        if let Some(Ok(raw)) = allocations {
             self.mem = raw
                 .lines()
                 .filter_map(|line| {
@@ -1393,14 +1404,31 @@ impl Scheduler {
                     if !runtime::valid_host(name) || mem.parse::<u64>().is_err() {
                         return None;
                     }
-                    Some((name.clone(), mem.clone()))
+                    let field = |key: &str| fields.get(key).cloned().unwrap_or_default();
+                    Some((
+                        name.clone(),
+                        Allocation {
+                            mem: mem.clone(),
+                            gres_used: field("GresUsed"),
+                            cpus_usable: field("CPUEfctv"),
+                            mem_reserved: field("MemSpecLimit"),
+                        },
+                    ))
                 })
                 .collect();
+            self.mem_at = stamp;
             self.mem_next =
                 stamp + runtime::env_seconds("SLURM_GPU_TUI_MEM_REFRESH_SEC", 15.0, 1.0);
         }
         for node in &mut sample.nodes {
-            node.mem_alloc = self.mem.get(&node.name).cloned().unwrap_or_default();
+            let facts = self.mem.get(&node.name).cloned().unwrap_or_default();
+            node.mem_alloc = facts.mem;
+            node.cpus_usable = facts.cpus_usable;
+            node.mem_reserved = facts.mem_reserved;
+            // Old GPU use must not be reported as capacity that is free now.
+            if stamp - self.mem_at <= 30.0 {
+                node.gres_used = facts.gres_used;
+            }
         }
         if !backend_error.is_empty() {
             sample

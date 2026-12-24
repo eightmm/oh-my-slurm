@@ -1,12 +1,15 @@
 use crate::{
     Result,
     job_view::Entry,
-    model::{Node, Snapshot, json_number},
+    model::{Job, Node, Snapshot, json_number},
     rules, runtime,
     terminal::{self, ColorMode, Tone},
 };
 use serde::Deserialize;
-use std::{cmp::Reverse, os::unix::fs::MetadataExt, path::PathBuf};
+use std::{cmp::Reverse, io::Write, os::unix::fs::MetadataExt, path::PathBuf};
+use unicode_width::UnicodeWidthStr;
+
+const ENDING_SOON_SEC: u64 = 3600;
 
 #[derive(Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
 pub enum Scope {
@@ -34,15 +37,24 @@ pub struct Options {
         help = "Optional public, administrator-owned login display settings"
     )]
     pub config: PathBuf,
+    #[arg(
+        long,
+        help = "Login hook mode: print nothing when disabled or when another login screen is active"
+    )]
+    pub login: bool,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Config {
-    title: String,
-    notice_file: Option<PathBuf>,
-    guide: String,
-    hints: Vec<String>,
+pub(crate) struct Config {
+    pub title: String,
+    pub notice_file: Option<PathBuf>,
+    pub guide: String,
+    pub hints: Vec<String>,
+    // Shown by `sgpu guide`, not at login.
+    pub rules: Vec<String>,
+    pub submit: Vec<String>,
+    pub contact: String,
 }
 
 fn public_file(path: &std::path::Path, limit: u64) -> Result<Vec<u8>> {
@@ -54,8 +66,9 @@ fn public_file(path: &std::path::Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn run(options: Options) -> Result<i32> {
-    let config = match public_file(&options.config, 8192) {
+/// Missing settings use defaults; `None` means the file exists but is unusable.
+pub(crate) fn load_config(path: &std::path::Path) -> Option<Config> {
+    match public_file(path, 8192) {
         Ok(bytes) => serde_json::from_slice::<Config>(&bytes).ok(),
         Err(error)
             if error
@@ -65,7 +78,14 @@ pub fn run(options: Options) -> Result<i32> {
             Some(Config::default())
         }
         Err(_) => None,
-    };
+    }
+}
+
+pub fn run(options: Options) -> Result<i32> {
+    if options.login && crate::login::silenced(&Default::default()).is_some() {
+        return Ok(0);
+    }
+    let config = load_config(&options.config);
     let notices = if options.scope == Scope::Personal {
         None
     } else {
@@ -76,7 +96,12 @@ pub fn run(options: Options) -> Result<i32> {
     };
     let width = options
         .width
-        .or_else(|| crossterm::terminal::size().ok().map(|s| s.0))
+        .or_else(|| {
+            crossterm::terminal::size()
+                .ok()
+                .map(|s| s.0)
+                .filter(|w| *w > 0)
+        })
         .unwrap_or(80)
         .clamp(16, 240) as usize;
     let mut lines = Lines {
@@ -86,7 +111,12 @@ pub fn run(options: Options) -> Result<i32> {
     };
     let config_bad = config.is_none();
     let config = config.unwrap_or_default();
-    let data = runtime::read_snapshot(Some(30.0)).and_then(|data| {
+    let snapshot = if options.login {
+        runtime::read_trusted_snapshot(Some(30.0))
+    } else {
+        runtime::read_snapshot(Some(30.0))
+    };
+    let data = snapshot.and_then(|data| {
         let stamp = chrono::DateTime::parse_from_rfc3339(&data.ts)?;
         if !(-5.0..=30.0).contains(&(runtime::now() - stamp.timestamp_millis() as f64 / 1000.0)) {
             return Err("collector snapshot is stale".into());
@@ -104,6 +134,7 @@ pub fn run(options: Options) -> Result<i32> {
         &config,
         options.scope,
         identity.as_ref().map(|(uid, name)| (*uid, name.as_str())),
+        runtime::now(),
     );
     if options.scope != Scope::Personal {
         if config_bad {
@@ -134,10 +165,12 @@ pub fn run(options: Options) -> Result<i32> {
         {
             lines.push(hint, Tone::Muted);
         }
-        lines.push("Open: sgpu | chkgpu --summary", Tone::Value);
-        lines.push("Jobs: chkqueue --mine | chkfail", Tone::Value);
+        lines.push(
+            "Help: sgpu guide | Monitor: sgpu | Queue: chkqueue --mine",
+            Tone::Value,
+        );
     }
-    print!("{}", lines.text);
+    let _ = std::io::stdout().write_all(lines.text.as_bytes());
     // An unavailable collector must never prevent a login or start a query.
     Ok(0)
 }
@@ -169,12 +202,265 @@ fn node_tone(node: &Node) -> Tone {
     }
 }
 
+fn mine(job: &Job, uid: u32, user: &str) -> bool {
+    if job.uid >= 0 {
+        job.uid == i64::from(uid)
+    } else {
+        job.user == user
+    }
+}
+
+/// Only problems the account owner can act on; silent when there are none.
+fn attention(out: &mut Lines, data: &Snapshot, scheduler_ok: bool, uid: u32, user: &str, now: f64) {
+    let policy = &data.policy;
+    if policy.failures_fresh(now) {
+        if let Some(row) = policy
+            .failures
+            .iter()
+            .find(|row| row.uid == i64::from(uid) && row.count > 0)
+        {
+            out.push(
+                &format!(
+                    "! {} failed in 24h: latest #{} {} {} ago | chkfail",
+                    jobs(row.count as usize),
+                    row.jobid,
+                    row.outcome,
+                    rules::span((now - row.ended).max(0.0) as u64)
+                ),
+                Tone::Alert,
+            );
+        }
+    } else if policy.failures_observed_at > 0.0 {
+        out.push("Recent failures unknown | chkfail", Tone::Muted);
+    }
+    if !scheduler_ok {
+        return;
+    }
+    let list = |items: &[String]| {
+        let more = items.len().saturating_sub(2);
+        let shown = items.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+        if more > 0 {
+            format!("{shown}, +{more} more")
+        } else {
+            shown
+        }
+    };
+    let mut ending: Vec<_> = data
+        .jobs
+        .iter()
+        .filter(|job| mine(job, uid, user))
+        .filter_map(|job| Some((Entry::Running(job).left()?, &job.jobid)))
+        .filter(|(left, _)| *left < ENDING_SOON_SEC)
+        .collect();
+    ending.sort();
+    if !ending.is_empty() {
+        let items: Vec<_> = ending
+            .iter()
+            .map(|(left, id)| format!("#{id} in {}", rules::span(*left)))
+            .collect();
+        out.push(
+            &format!(
+                "! {} near the time limit: {}",
+                jobs(items.len()),
+                list(&items)
+            ),
+            Tone::Busy,
+        );
+    }
+    let blocked: Vec<_> = data
+        .pending
+        .iter()
+        .filter(|job| {
+            job.user == user
+                && [
+                    "DependencyNeverSatisfied",
+                    "BadConstraints",
+                    "PartitionTimeLimit",
+                    "JobHeldAdmin",
+                ]
+                .iter()
+                .any(|reason| job.reason.starts_with(reason))
+        })
+        .map(|job| format!("#{} {}", job.jobid, job.reason))
+        .collect();
+    if !blocked.is_empty() {
+        out.push(
+            &format!(
+                "! {} cannot start as submitted: {} | sgpu explain JOBID",
+                jobs(blocked.len()),
+                list(&blocked)
+            ),
+            Tone::Alert,
+        );
+    }
+}
+
+fn jobs(count: usize) -> String {
+    format!("{count} job{}", if count == 1 { "" } else { "s" })
+}
+
+fn capacity(out: &mut Lines, data: &Snapshot) {
+    let down: Vec<_> = data
+        .nodes
+        .iter()
+        .filter(|node| matches!(node_tone(node), Tone::Alert) || node.state.contains('*'))
+        .map(|node| format!("{} {}", node.name, node.state))
+        .collect();
+    if !down.is_empty() {
+        out.push(
+            &format!("! Unavailable nodes: {}", down.join(", ")),
+            Tone::Alert,
+        );
+    }
+    let capacity = rules::capacity(&data.nodes, &data.policy);
+    let label = |gpu: &rules::Startable| {
+        format!(
+            "{}{}",
+            if gpu.model.is_empty() {
+                "gpu"
+            } else {
+                &gpu.model
+            },
+            gpu.vram_gib.map(|v| format!(" {v}G")).unwrap_or_default()
+        )
+    };
+    let (free, full): (Vec<_>, Vec<_>) = capacity.gpus.iter().partition(|gpu| gpu.free > 0);
+    if free.is_empty() && !full.is_empty() && capacity.unknown.is_empty() {
+        out.push("No GPU can start a new job right now", Tone::Busy);
+    }
+    for gpu in free.iter().take(4) {
+        let row = format!(
+            "GPU {}: {}/{} free{}",
+            label(gpu),
+            gpu.free,
+            gpu.total,
+            if gpu.restricted {
+                " (restricted partition)"
+            } else {
+                ""
+            }
+        );
+        // A clipped command could still be copied and would be wrong.
+        let command = crate::guide::submit(&gpu.partition, &gpu.model);
+        let joined = format!("{row} | {command}");
+        if joined.width() <= out.width {
+            out.push(&joined, Tone::Good);
+        } else {
+            out.push(&row, Tone::Good);
+            if command.width() + 2 <= out.width {
+                out.push(&format!("  {command}"), Tone::Good);
+            }
+        }
+    }
+    let rest: Vec<_> = free
+        .iter()
+        .skip(4)
+        .chain(&full)
+        .map(|gpu| format!("{} {}/{}", label(gpu), gpu.free, gpu.total))
+        .collect();
+    if !rest.is_empty() {
+        out.push(&format!("Other GPUs: {}", rest.join(", ")), Tone::Muted);
+    }
+    if !capacity.blocked.is_empty() {
+        out.push(
+            &format!(
+                "{} idle GPU blocked by CPU/RAM on {}",
+                capacity.blocked.values().sum::<u32>(),
+                capacity
+                    .blocked
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Tone::Muted,
+        );
+    }
+    for (node, fits) in &capacity.shared {
+        out.push(
+            &format!("{node}: only {fits} more GPU in total fit its CPU/RAM"),
+            Tone::Muted,
+        );
+    }
+    if !capacity.unknown.is_empty() {
+        out.push(
+            &format!("! GPU use unknown on {}", capacity.unknown.join(", ")),
+            Tone::Busy,
+        );
+    }
+    for cpu in capacity.cpus.iter().take(2) {
+        out.push(
+            &format!(
+                "CPU {}: {}/{} cores free{}",
+                cpu.partition,
+                cpu.free,
+                cpu.total,
+                if cpu.per_node > 0 {
+                    format!(" | max {} per node", cpu.per_node)
+                } else {
+                    String::new()
+                }
+            ),
+            Tone::Normal,
+        );
+    }
+}
+
+/// Used until the collector has published partition limits.
+fn node_rows(out: &mut Lines, data: &Snapshot) {
+    let mut nodes: Vec<_> = data.nodes.iter().collect();
+    nodes.sort_by_key(|n| (!matches!(node_tone(n), Tone::Alert), !n.stale, &n.name));
+    for node in nodes.iter().take(6) {
+        let cpus = |raw: &str| {
+            raw.parse::<u64>()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|_| "?".into())
+        };
+        let gpu = if node.has_gpu {
+            let count = node
+                .gpus
+                .len()
+                .max(crate::scheduler::gpu_count(&node.gres) as usize);
+            let allocated: u64 = node.jobs.iter().map(|job| u64::from(job.gpu_count)).sum();
+            format!(
+                " | GPU {allocated}/{} allocated",
+                if count == 0 || allocated > count as u64 {
+                    "?".into()
+                } else {
+                    count.to_string()
+                }
+            )
+        } else {
+            String::new()
+        };
+        out.push(
+            &format!(
+                "{}{} {} | CPU {}/{} allocated{}",
+                if node.stale { "STALE " } else { "" },
+                node.name,
+                node.state,
+                cpus(&node.cpu_alloc),
+                cpus(&node.cpus),
+                gpu
+            ),
+            node_tone(node),
+        );
+    }
+    if nodes.len() > 6 {
+        out.push(
+            &format!("... {} more nodes: sgpu", nodes.len() - 6),
+            Tone::Muted,
+        );
+    }
+}
+
 fn render(
     out: &mut Lines,
     data: Option<&Snapshot>,
     config: &Config,
     scope: Scope,
     identity: Option<(u32, &str)>,
+    now: f64,
 ) {
     if scope != Scope::Personal {
         out.push(
@@ -196,6 +482,11 @@ fn render(
     let scheduler_ok = data.errors.is_empty()
         && data.scheduler.error.is_empty()
         && data.nodes.iter().all(|n| n.scheduler_available);
+    if scope != Scope::Cluster
+        && let Some((uid, user)) = identity
+    {
+        attention(out, data, scheduler_ok, uid, user, now);
+    }
     if scope != Scope::Personal {
         out.push(
             &format!(
@@ -215,49 +506,10 @@ fn render(
                 ),
                 Tone::Bold,
             );
-            let mut nodes: Vec<_> = data.nodes.iter().collect();
-            nodes.sort_by_key(|n| (!matches!(node_tone(n), Tone::Alert), !n.stale, &n.name));
-            for node in nodes.iter().take(6) {
-                let cpus = |raw: &str| {
-                    raw.parse::<u64>()
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|_| "?".into())
-                };
-                let gpu = if node.has_gpu {
-                    let count = node
-                        .gpus
-                        .len()
-                        .max(crate::scheduler::gpu_count(&node.gres) as usize);
-                    let allocated: u64 = node.jobs.iter().map(|job| u64::from(job.gpu_count)).sum();
-                    format!(
-                        " | GPU {allocated}/{} allocated",
-                        if count == 0 || allocated > count as u64 {
-                            "?".into()
-                        } else {
-                            count.to_string()
-                        }
-                    )
-                } else {
-                    String::new()
-                };
-                out.push(
-                    &format!(
-                        "{}{} {} | CPU {}/{} allocated{}",
-                        if node.stale { "STALE " } else { "" },
-                        node.name,
-                        node.state,
-                        cpus(&node.cpu_alloc),
-                        cpus(&node.cpus),
-                        gpu
-                    ),
-                    node_tone(node),
-                );
-            }
-            if nodes.len() > 6 {
-                out.push(
-                    &format!("... {} more nodes: sgpu", nodes.len() - 6),
-                    Tone::Muted,
-                );
+            if data.policy.fresh(now) && !data.policy.partitions.is_empty() {
+                capacity(out, data);
+            } else {
+                node_rows(out, data);
             }
         } else {
             out.push(
@@ -278,7 +530,7 @@ fn render(
                 Tone::Busy
             },
         );
-        if crate::users::storage_fresh(&data.controller, runtime::now()) {
+        if crate::users::storage_fresh(&data.controller, now) {
             let mut shown = 0;
             for fs in data.controller["filesystems"]
                 .as_array()
@@ -325,19 +577,31 @@ fn render(
         let running: Vec<_> = data
             .jobs
             .iter()
-            .filter(|j| {
-                if j.uid >= 0 {
-                    j.uid == i64::from(uid)
-                } else {
-                    j.user == user
-                }
-            })
+            .filter(|job| mine(job, uid, user))
             .collect();
         let mut pending: Vec<_> = data.pending.iter().filter(|j| j.user == user).collect();
+        // gpu_count is per node, and zero for per-job requests such as --gpus.
+        let requested: usize = running
+            .iter()
+            .map(|job| {
+                let nodes = crate::scheduler::expand_nodes(&job.node).map_or(1, |n| n.len().max(1));
+                job.gpu_count as usize * nodes
+            })
+            .sum();
+        let held = data
+            .nodes
+            .iter()
+            .flat_map(|node| &node.gpus)
+            .filter(|gpu| gpu.has_user(user))
+            .count();
+        let gpus = match requested.max(held) {
+            0 => String::new(),
+            count => format!(" ({count} GPU)"),
+        };
         pending.sort_by_key(|j| Reverse(j.priority.parse::<u64>().unwrap_or(0)));
         out.push(
             &format!(
-                "My jobs ({user}): {} running | {} pending",
+                "My jobs ({user}): {} running{gpus} | {} pending",
                 running.len(),
                 pending.len()
             ),
@@ -403,8 +667,7 @@ fn notice_lines(out: &mut Lines, raw: &str, today: chrono::NaiveDate) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Job, PendingJob};
-    use unicode_width::UnicodeWidthStr;
+    use crate::model::{Failures, Partition, PendingJob, Policy};
 
     #[test]
     fn shared_and_personal_scopes_keep_accounts_states_and_terminal_width_distinct() {
@@ -455,6 +718,7 @@ mod tests {
             &Config::default(),
             Scope::Cluster,
             Some((1001, "alice")),
+            1000.0,
         );
         assert!(!out.text.contains("My jobs") && !out.text.contains("MY_JOB"));
         assert!(out.text.contains("GPU 1/2 allocated"));
@@ -465,6 +729,7 @@ mod tests {
             &Config::default(),
             Scope::Personal,
             Some((1001, "alice")),
+            1000.0,
         );
         assert!(out.text.contains("1 running | 1 pending") && out.text.contains("MY_JOB"));
         assert!(!out.text.contains("OTHER_UID"));
@@ -479,9 +744,125 @@ mod tests {
             },
             Scope::All,
             Some((1001, "alice")),
+            1000.0,
         );
         assert!(out.text.lines().all(|l| l.width() <= 16));
         assert!(!out.text.contains(['\x1b', '\r']));
+    }
+
+    #[test]
+    fn attention_is_personal_and_free_gpus_carry_a_command() {
+        let job = |id: &str, uid, elapsed: &str| Job {
+            jobid: id.into(),
+            uid,
+            elapsed: elapsed.into(),
+            time_limit: "04:00:00".into(),
+            node: "gpu[1-2]".into(),
+            gpu_count: 1,
+            ..Default::default()
+        };
+        let mut data = Snapshot {
+            nodes: vec![Node {
+                name: "gpu1".into(),
+                state: "mixed".into(),
+                partition: "ada".into(),
+                cpus: "16".into(),
+                cpu_alloc: "4".into(),
+                gres: "gpu:6000ada:4".into(),
+                gres_used: "gpu:6000ada:2(IDX:0-1)".into(),
+                ..Default::default()
+            }],
+            jobs: vec![
+                job("1", 1001, "03:30:00"),
+                job("2", 1001, "01:00:00"),
+                job("3", 1002, "03:59:00"),
+            ],
+            pending: vec![PendingJob {
+                jobid: "4".into(),
+                user: "alice".into(),
+                reason: "DependencyNeverSatisfied".into(),
+                ..Default::default()
+            }],
+            policy: Policy {
+                observed_at: 9000.0,
+                failures_observed_at: 9000.0,
+                partitions: vec![Partition {
+                    name: "ada".into(),
+                    state: "UP".into(),
+                    cpus_per_gpu: 6,
+                    ..Default::default()
+                }],
+                failures: vec![Failures {
+                    uid: 1001,
+                    count: 3,
+                    jobid: "9".into(),
+                    outcome: "OUT_OF_MEMORY".into(),
+                    ended: 2000.0,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let show = |data: &Snapshot, scope, identity, now| {
+            let mut out = Lines {
+                text: String::new(),
+                width: 120,
+                color: false,
+            };
+            render(
+                &mut out,
+                Some(data),
+                &Config::default(),
+                scope,
+                Some(identity),
+                now,
+            );
+            out.text
+        };
+        let text = show(&data, Scope::All, (1001, "alice"), 9200.0);
+        for expected in [
+            "! 3 jobs failed in 24h: latest #9 OUT_OF_MEMORY 2.0h ago | chkfail",
+            "! 1 job near the time limit: #1 in 30m",
+            "! 1 job cannot start as submitted: #4 DependencyNeverSatisfied",
+            "GPU 6000ada: 2/4 free | sbatch -p ada --gres=gpu:6000ada:1 job.sh",
+            "2 running (4 GPU) | 1 pending",
+        ] {
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+        assert!(text.find("failed in 24h") < text.find("GPU 6000ada"));
+        for private in [
+            show(&data, Scope::Cluster, (1001, "alice"), 9200.0),
+            show(&data, Scope::All, (1003, "bob"), 9200.0),
+        ] {
+            assert!(!private.contains("failed") && !private.contains("time limit"));
+            assert!(!private.contains("cannot start as submitted"));
+        }
+        let old = show(&data, Scope::All, (1001, "alice"), 20000.0);
+        assert!(old.contains("Recent failures unknown"));
+        assert!(old.contains("allocated") && !old.contains("sbatch"));
+        for width in [40, 60, 72] {
+            let mut out = Lines {
+                text: String::new(),
+                width,
+                color: false,
+            };
+            capacity(&mut out, &data);
+            assert!(out.text.contains("2/4 free"));
+            for line in out.text.lines().filter(|line| line.contains("sbatch")) {
+                assert!(line.ends_with("job.sh"), "{line}");
+            }
+        }
+        data.jobs[1].gpu_count = 0;
+        data.jobs[0].gpu_count = 0;
+        data.nodes[0].gpus = vec![crate::model::Gpu {
+            alloc_jobid: "77".into(),
+            alloc_user: "alice".into(),
+            ..Default::default()
+        }];
+        assert!(show(&data, Scope::All, (1001, "alice"), 9200.0).contains("2 running (1 GPU) |"));
+        data.nodes[0].gres_used.clear();
+        let unknown = show(&data, Scope::Cluster, (1001, "alice"), 9200.0);
+        assert!(unknown.contains("GPU use unknown on gpu1") && !unknown.contains("No GPU"));
     }
 
     #[test]
@@ -501,6 +882,7 @@ mod tests {
             &Config::default(),
             Scope::All,
             Some((1001, "alice")),
+            1000.0,
         );
         assert!(out.text.contains("Scheduler unavailable"));
         assert!(!out.text.contains("0 running") && !out.text.contains("My jobs"));

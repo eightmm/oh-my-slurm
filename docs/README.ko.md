@@ -55,6 +55,8 @@ curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-slurm/refs/heads/main
 각 노드는 공유 파일시스템에 결과를 게시하며 설치 후에는 자동 업데이트를 받습니다.
 [노드 설정 가이드](PUSH.md)에 공유 경로·관리자 SSH/원격 sudo·호환성 조건이 있습니다.
 `--local-only`는 노드 업데이트를 게시하지 않고 마스터만 갱신합니다.
+처음 설치하면 [접속 화면](LOGIN.md#installed-login-screen)도 추가합니다.
+업그레이드에서는 `--login`을 줄 때만 추가하며 `--no-login`은 추가하지 않습니다.
 
 ## 사용법
 
@@ -73,6 +75,7 @@ sgpu fit 1 --nodes 2    # 다중 노드 적합성 (--cpu-only: CPU 전용)
 sgpu logs 12345 -e -f   # stderr 따라가기 (종료 작업 WorkDir 폴백 지원)
 sgpu doctor             # 수집·PID·공유 디렉터리 상태 진단
 sgpu welcome            # 게시된 데이터로 짧은 로그인 요약
+sgpu guide              # 파티션, 제한, 제출 예시와 서버 규칙
 ```
 
 | 조작 | 동작 |
