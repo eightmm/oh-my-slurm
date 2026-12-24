@@ -14,6 +14,13 @@ use std::{
 };
 use unicode_width::UnicodeWidthStr;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum View {
+    Matrix,
+    Summary,
+    /// CPU threads only.
+    Cpu,
+}
 #[derive(Clone, Default)]
 pub struct Inventory {
     pub state: String,
@@ -250,7 +257,7 @@ struct Presentation {
     color: bool,
     width: usize,
     user: String,
-    summary: bool,
+    view: View,
 }
 impl Presentation {
     fn paint(&self, text: &str, tone: Tone) -> String {
@@ -614,7 +621,7 @@ pub fn render(
             color: false,
             width: 100,
             user: String::new(),
-            summary: false,
+            view: View::Matrix,
         },
     )
 }
@@ -630,7 +637,11 @@ fn render_with(
         .map(|(name, _)| name.clone())
         .collect();
     gpu_nodes.sort_by(|a, b| natural(a, b));
-    let gpu_users = ordered(&allocation.gpu);
+    let gpu_users = if view.view == View::Cpu {
+        Vec::new()
+    } else {
+        ordered(&allocation.gpu)
+    };
     let mut users = gpu_users.clone();
     users.extend(
         ordered(&allocation.cpu)
@@ -638,21 +649,23 @@ fn render_with(
             .filter(|u| !gpu_users.contains(u)),
     );
     let mut out = String::new();
-    if !view.summary {
-        table(
-            &mut out,
-            "GPU allocation",
-            &gpu_nodes,
-            &gpu_users,
-            &allocation.gpu,
-            TableContext {
-                inventory,
-                gpu: true,
-                ends: &allocation.ends,
-                now,
-                view,
-            },
-        );
+    if view.view != View::Summary {
+        if view.view == View::Matrix {
+            table(
+                &mut out,
+                "GPU allocation",
+                &gpu_nodes,
+                &gpu_users,
+                &allocation.gpu,
+                TableContext {
+                    inventory,
+                    gpu: true,
+                    ends: &allocation.ends,
+                    now,
+                    view,
+                },
+            );
+        }
         for (category, label) in [
             (0, "CPU Threads — GPU nodes"),
             (1, "CPU Threads — CPU nodes"),
@@ -686,7 +699,24 @@ fn render_with(
                 },
             );
         }
-        if !allocation.pending.is_empty() {
+        if view.view == View::Cpu && !users.is_empty() {
+            out.push_str(&format!(
+                "\n{}\n",
+                view.paint("── CPU threads by user", Tone::Heading)
+            ));
+            for user in &users {
+                let (label, tone) = view.user(user);
+                out.push_str(&format!(
+                    "{} {}\n",
+                    view.paint(&cell(&label, 13, false), tone),
+                    allocation.cpu[user]
+                        .values()
+                        .map(|n| u64::from(*n))
+                        .sum::<u64>()
+                ));
+            }
+        }
+        if view.view == View::Matrix && !allocation.pending.is_empty() {
             out.push_str(&format!(
                 "\n{}\n",
                 view.paint("── Pending jobs", Tone::Heading)
@@ -707,7 +737,7 @@ fn render_with(
     } else {
         node_summary(&mut out, inventory, allocation, now, view);
     }
-    if !allocation.pending_reasons.is_empty() {
+    if view.view != View::Cpu && !allocation.pending_reasons.is_empty() {
         out.push_str(&format!(
             "\n{}\n",
             view.paint("── Pending reasons", Tone::Heading)
@@ -756,10 +786,19 @@ fn render_with(
         .unwrap_or_default();
     let mut header = format!(
         "\n{}\n{}\n\n",
-        view.paint("sgpu · cluster allocation", Tone::Heading),
+        view.paint(
+            if view.view == View::Cpu {
+                "sgpu · CPU threads by user"
+            } else {
+                "sgpu · cluster allocation"
+            },
+            Tone::Heading
+        ),
         view.paint(&timestamp, Tone::Muted)
     );
-    header.push_str(&view.resource("GPU", gpu_used, gpu_total));
+    if view.view != View::Cpu {
+        header.push_str(&view.resource("GPU", gpu_used, gpu_total));
+    }
     header.push_str(&view.resource(
         if inventory.values().any(|n| n.cpu_alloc.is_none()) {
             "CPU ~"
@@ -769,32 +808,43 @@ fn render_with(
         cpu_used,
         cpu_total,
     ));
-    let blocked = inventory.values().filter(|n| !admitting(&n.state)).count();
-    let unallocated: u64 = inventory
-        .iter()
-        .filter(|(_, n)| admitting(&n.state))
-        .map(|(name, n)| u64::from(n.gpus).saturating_sub(sum(&allocation.gpu, name)))
-        .sum();
-    header.push_str(&format!(
-        "Nodes: {} · blocked/unknown {blocked} · GPU unallocated on up nodes: {unallocated}\n",
-        inventory.len()
-    ));
-    let pending: u64 = allocation
-        .pending
-        .values()
-        .flat_map(|r| r.values())
-        .map(|n| u64::from(*n))
-        .sum();
-    header.push_str(&format!("Pending jobs: {pending}\n"));
+    if view.view != View::Cpu {
+        let blocked = inventory.values().filter(|n| !admitting(&n.state)).count();
+        let unallocated: u64 = inventory
+            .iter()
+            .filter(|(_, n)| admitting(&n.state))
+            .map(|(name, n)| u64::from(n.gpus).saturating_sub(sum(&allocation.gpu, name)))
+            .sum();
+        header.push_str(&format!(
+            "Nodes: {} · blocked/unknown {blocked} · GPU unallocated on up nodes: {unallocated}\n",
+            inventory.len()
+        ));
+        let pending: u64 = allocation
+            .pending
+            .values()
+            .flat_map(|r| r.values())
+            .map(|n| u64::from(*n))
+            .sum();
+        header.push_str(&format!("Pending jobs: {pending}\n"));
+    }
     header.push_str(&out);
     out = header;
-    for note in [
-        "Allocation, not measured utilization.",
-        "Next end ~ follows job time limits, not actual finishes.",
-        "Unallocated is not an admission guarantee. * marks your jobs.",
-        "CPU user rows split multi-node requests; node totals use sinfo.",
-        "! marks blocked/unknown nodes. --summary shows node details.",
-    ] {
+    let notes: &[&str] = if view.view == View::Cpu {
+        &[
+            "Threads reserved by jobs, not measured CPU load. * marks your jobs.",
+            "User rows split multi-node requests; node totals use sinfo.",
+            "! marks blocked/unknown nodes. chkgpu shows GPUs and pending jobs.",
+        ]
+    } else {
+        &[
+            "Allocation, not measured utilization.",
+            "Next end ~ follows job time limits, not actual finishes.",
+            "Unallocated is not an admission guarantee. * marks your jobs.",
+            "CPU user rows split multi-node requests; node totals use sinfo.",
+            "! marks blocked/unknown nodes. --summary shows node details.",
+        ]
+    };
+    for note in notes {
         out.push_str(&view.paint(note, Tone::Muted));
         out.push('\n');
     }
@@ -872,7 +922,7 @@ fn conf_fallback(inventory: &mut BTreeMap<String, Inventory>) {
     }
 }
 
-pub fn run(color: ColorMode, summary: bool) -> Result<()> {
+pub fn run(color: ColorMode, view: View) -> Result<()> {
     let (queue, nodes, cpu) = std::thread::scope(|scope| {
         let queue = scope.spawn(|| {
             process::run(
@@ -925,7 +975,7 @@ pub fn run(color: ColorMode, summary: bool) -> Result<()> {
                     .unwrap_or(100)
                     .max(40),
                 user: cli::current_user(),
-                summary,
+                view,
             }
         )
     );
@@ -956,7 +1006,7 @@ mod tests {
             color: false,
             width: 100,
             user: String::new(),
-            summary: true,
+            view: View::Summary,
         };
         let summary = render_with(&inventory, &allocation, now, &view);
         assert!(summary.contains("Node capacity"));
@@ -999,7 +1049,7 @@ mod tests {
                 color: false,
                 width,
                 user: String::new(),
-                summary: true,
+                view: View::Summary,
             };
             let summary = render_with(&inventory, &Allocation::default(), 0.0, &view);
             for row in summary.lines().filter(|l| l.starts_with("gpu")) {
@@ -1045,7 +1095,7 @@ mod tests {
                 color: false,
                 width: 50,
                 user: String::new(),
-                summary: false,
+                view: View::Matrix,
             },
         );
         assert!(!plain.contains('\x1b'));

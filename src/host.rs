@@ -476,6 +476,47 @@ fn disk_name(block: &Path, dev: u64) -> Option<String> {
     None
 }
 
+/// Use of one published filesystem as an ordinary account sees it.
+pub struct Volume {
+    pub mount: String,
+    pub total: f64,
+    pub available: f64,
+    pub percent: f64,
+    /// Share of file slots in use; none when the filesystem has no fixed count.
+    pub files: Option<f64>,
+}
+impl Volume {
+    /// Space or file slots, whichever runs out first.
+    pub fn fullest(&self) -> f64 {
+        self.percent.max(self.files.unwrap_or(0.0))
+    }
+}
+pub fn volumes(controller: &Value, now: f64) -> Vec<Volume> {
+    if !crate::users::storage_fresh(controller, now) {
+        return Vec::new();
+    }
+    let used = |total: f64, left: f64| (100.0 - 100.0 * left / total).clamp(0.0, 100.0);
+    controller["filesystems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|fs| {
+            let total = json_number(&fs["total_bytes"]).filter(|v| *v > 0.0)?;
+            let available = json_number(&fs["available_bytes"]).filter(|v| *v >= 0.0)?;
+            Some(Volume {
+                mount: fs["mount"].as_str()?.to_string(),
+                total,
+                available,
+                percent: used(total, available),
+                files: json_number(&fs["files_total"])
+                    .filter(|v| *v > 0.0)
+                    .zip(json_number(&fs["files_available"]).filter(|v| *v >= 0.0))
+                    .map(|(total, left)| used(total, left)),
+            })
+        })
+        .collect()
+}
+
 pub fn storage(users: &BTreeMap<String, u32>) -> Value {
     let mut users = users.clone();
     let mut truncated = users.len() > 128;

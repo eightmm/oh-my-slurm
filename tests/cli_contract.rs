@@ -533,6 +533,16 @@ fn quick_commands_share_colors_respect_pipes_and_keep_json_and_columns_clean() {
     let summary = run(&["--summary"]);
     assert!(summary.contains("Node capacity") && summary.contains("CPU idle"));
     assert!(!summary.contains("GPU allocation") && !summary.contains('\x1b'));
+    let threads = successful(
+        fixture
+            .binary(env!("CARGO_BIN_EXE_chkthread"))
+            .args(["--color", "never"])
+            .output()
+            .unwrap(),
+    );
+    assert!(threads.contains("CPU Threads") && threads.contains("8/16"));
+    assert!(threads.contains("── CPU threads by user\nalice         8\n"));
+    assert!(!threads.contains("GPU allocation") && !threads.contains("Pending"));
     assert!(run(&["--color", "always"]).contains("\x1b[38;"));
     assert!(!run(&["--color", "never"]).contains('\x1b'));
 

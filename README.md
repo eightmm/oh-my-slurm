@@ -66,6 +66,7 @@ chkgpu                  # User × node allocation matrix
 chkgpu --summary        # Node headroom and pending reasons
 chkqueue --mine         # My pending jobs by priority, wait and reason
 chkfail                 # My failures/stops ending in the last 24h
+chkthread               # CPU threads per user and node
 sgpu explain 12345      # Pending facts, interpretation and node headroom
 sgpu me                 # My jobs and usage
 sgpu users              # Per-user resources
@@ -97,7 +98,7 @@ Use `sgpu --help` for all commands. Structured `--json` output is supported on
 `doctor`, `host`, `users`, `me`, `explain`, `waste`, `usage`, `jobs`, `report`,
 `fit`, `queue`, and `failures`. Highlight an account with
 `sgpu --highlight-user alice`; permissions still follow the executing account. All
-three `chk*` commands share `--color auto|always|never`, respect `NO_COLOR`, and
+four `chk*` commands share `--color auto|always|never`, respect `NO_COLOR`, and
 omit colors in pipes by default.
 Cyan headings · green own jobs/clear results · yellow waiting/stopped · red failures/full capacity · grey context.
 JSON stays uncolored, including with `--color always`.

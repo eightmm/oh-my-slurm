@@ -210,6 +210,7 @@ fn render(
         ("sgpu explain JOBID", "why a job is still waiting"),
         ("chkqueue --mine", "my waiting jobs"),
         ("chkfail", "my failed jobs in the last 24h"),
+        ("chkthread", "CPU threads per user and node"),
     ]);
     let commands: Vec<_> = commands
         .iter()

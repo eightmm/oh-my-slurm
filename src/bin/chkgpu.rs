@@ -17,7 +17,12 @@ struct Args {
 }
 fn main() {
     let args = Args::parse();
-    if let Err(error) = sgpu::quickview::run(args.color, args.summary) {
+    let view = if args.summary {
+        sgpu::quickview::View::Summary
+    } else {
+        sgpu::quickview::View::Matrix
+    };
+    if let Err(error) = sgpu::quickview::run(args.color, view) {
         eprintln!("chkgpu: {error}");
         std::process::exit(1);
     }

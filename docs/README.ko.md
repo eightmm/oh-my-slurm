@@ -66,6 +66,7 @@ chkgpu                  # 사용자 × 노드 할당 행렬
 chkgpu --summary        # 노드 여유량과 대기 이유
 chkqueue --mine         # 내 대기 작업의 priority·대기 시간·이유
 chkfail                 # 최근 24시간에 끝난 내 실패·중단 작업
+chkthread               # 사용자·노드별 CPU 스레드 할당
 sgpu explain 12345      # 대기 사실·해석·노드 여유량
 sgpu me                 # 내 작업·사용량
 sgpu users              # 사용자별 자원
@@ -96,7 +97,7 @@ sgpu guide              # 파티션, 제한, 제출 예시와 서버 규칙
 전체 명령은 `sgpu --help`에서 확인합니다. `doctor`, `host`, `users`, `me`,
 `explain`, `waste`, `usage`, `jobs`, `report`, `fit`, `queue`, `failures`에서
 `--json` 구조화 출력을 지원합니다. `sgpu --highlight-user alice`로 계정을
-강조할 수 있으며 권한은 실행 계정을 따릅니다. 세 `chk*` 명령은 공통으로
+강조할 수 있으며 권한은 실행 계정을 따릅니다. 네 `chk*` 명령은 공통으로
 `--color auto|always|never`와 `NO_COLOR`를 지원하며 파이프에서는 기본으로 색을 끕니다.
 청록 제목 · 초록 본인/이상 없음 · 노랑 대기/중단 · 빨강 실패/할당 포화 · 회색 보조 정보로 통일했습니다.
 JSON에는 `--color always`에서도 색상 코드를 넣지 않습니다.

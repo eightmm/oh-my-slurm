@@ -40,6 +40,9 @@ Shared MOTD is cached across accounts. Use `--scope cluster` there; put personal
 summaries in the user's interactive shell. The executing account comes from its
 numeric identity, not `$USER`. Job details and logs are never printed.
 
+Any filesystem except `/boot` that has used 85 % of its space or file slots adds a
+warning line, even when `storage` does not list it.
+
 ## Installed login screen
 
 A first master installation adds `/etc/profile.d/sgpu-login.sh`. It runs
