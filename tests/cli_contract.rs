@@ -543,6 +543,34 @@ fn quick_commands_share_colors_respect_pipes_and_keep_json_and_columns_clean() {
     assert!(threads.contains("CPU Threads") && threads.contains("8/16"));
     assert!(threads.contains("── CPU threads by user\nalice         8\n"));
     assert!(!threads.contains("GPU allocation") && !threads.contains("Pending"));
+    let same = |name: &str, short: &[&str], long: &[&str]| {
+        let mut outputs = [(name, short), (env!("CARGO_BIN_EXE_sgpu"), long)].map(|(bin, args)| {
+            let mut command = fixture.binary(bin);
+            command.args(args).args(["--color", "always"]);
+            successful(command.output().unwrap())
+        });
+        for output in &mut outputs {
+            // The second header line is the time of the call.
+            *output = output
+                .lines()
+                .enumerate()
+                .filter(|(index, _)| *index != 2)
+                .map(|(_, line)| format!("{line}\n"))
+                .collect();
+        }
+        assert_eq!(outputs[0], outputs[1], "{long:?}");
+    };
+    same(env!("CARGO_BIN_EXE_chkgpu"), &[], &["alloc"]);
+    same(
+        env!("CARGO_BIN_EXE_chkgpu"),
+        &["--summary"],
+        &["alloc", "--summary"],
+    );
+    same(env!("CARGO_BIN_EXE_chkthread"), &[], &["alloc", "--cpu"]);
+    assert_eq!(
+        fixture.run(&["alloc", "--cpu", "--summary"]).status.code(),
+        Some(2)
+    );
     assert!(run(&["--color", "always"]).contains("\x1b[38;"));
     assert!(!run(&["--color", "never"]).contains('\x1b'));
 
@@ -572,9 +600,11 @@ fn quick_commands_share_colors_respect_pipes_and_keep_json_and_columns_clean() {
         (env!("CARGO_BIN_EXE_chkgpu"), vec![]),
         (env!("CARGO_BIN_EXE_chkqueue"), vec![]),
         (env!("CARGO_BIN_EXE_chkfail"), vec![]),
+        (env!("CARGO_BIN_EXE_sgpu"), vec!["alloc"]),
         (env!("CARGO_BIN_EXE_sgpu"), vec!["queue"]),
         (env!("CARGO_BIN_EXE_sgpu"), vec!["failures"]),
     ] {
+        let allocation = prefix == ["alloc"] || executable == env!("CARGO_BIN_EXE_chkgpu");
         let render = |args: &[&str], term: &str, no_color: bool| {
             let mut command = fixture.binary(executable);
             command
@@ -610,11 +640,11 @@ fn quick_commands_share_colors_respect_pipes_and_keep_json_and_columns_clean() {
         } else {
             assert!(colored.contains("\x1b[38;5;210;1mDependencyNeverSatisfied"));
             assert!(colored.contains("\x1b[38;5;222mResources"));
-            if executable != env!("CARGO_BIN_EXE_chkgpu") {
+            if !allocation {
                 assert!(plain.contains("4294967295_4294967295"));
             }
         }
-        if executable != env!("CARGO_BIN_EXE_chkgpu") {
+        if !allocation {
             let json = render(&["--json", "--color", "always"], "xterm-256color", false);
             assert!(!json.contains('\x1b'));
             let report: serde_json::Value = serde_json::from_str(&json).unwrap();

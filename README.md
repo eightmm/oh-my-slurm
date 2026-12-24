@@ -62,11 +62,11 @@ upgrades add it only with `--login`, and `--no-login` leaves it out.
 
 ```bash
 sgpu                    # Interactive dashboard
-chkgpu                  # User × node allocation matrix
-chkgpu --summary        # Node headroom and pending reasons
+sgpu alloc              # User × node allocation matrix (short: chkgpu)
+sgpu alloc --summary    # Node headroom and pending reasons
+sgpu alloc --cpu        # CPU threads per user and node (short: chkthread)
 chkqueue --mine         # My pending jobs by priority, wait and reason
 chkfail                 # My failures/stops ending in the last 24h
-chkthread               # CPU threads per user and node
 sgpu explain 12345      # Pending facts, interpretation and node headroom
 sgpu me                 # My jobs and usage
 sgpu users              # Per-user resources
@@ -111,6 +111,7 @@ Row click selects; double-click or **Detail** opens it, and right-click or `a` o
 Short detail windows expand to the screen; use the wheel, `↑↓`, `Space`/`b`, `PgUp`/`PgDn`, `g`/`G`, or paging buttons to scroll, and `f` / **Follow** to toggle live log tailing.
 Inside details/logs, `/` finds literal text; `n` / `N` move between matching lines. Enter applies, `Ctrl+U` / `[×]` clears input, and Esc clears the search first before closing the popup.
 
+`chkgpu` = `sgpu alloc` (`--summary`, `--cpu`); `chkthread` = `sgpu alloc --cpu`.
 `chkqueue` = `sgpu queue` (`--mine`, `--partition`, `--limit`, `--json`).
 `chkfail` = `sgpu failures` (`--hours 24`, `--json`): one owner-only accounting query,
 UTC end-time window; cancellations/preemptions are separate, allocation records exclude job steps.

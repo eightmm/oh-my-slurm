@@ -14,6 +14,37 @@ use std::{
 };
 use unicode_width::UnicodeWidthStr;
 
+#[derive(clap::Args)]
+pub struct Options {
+    #[arg(
+        long,
+        help = "Compact node capacity and pending-reason report instead of allocation matrices"
+    )]
+    pub summary: bool,
+    #[arg(
+        long,
+        conflicts_with = "summary",
+        help = "CPU threads only, with a total per user"
+    )]
+    pub cpu: bool,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "auto",
+        help = "Color output; auto respects NO_COLOR and TERM=dumb"
+    )]
+    pub color: ColorMode,
+}
+impl Options {
+    pub fn run(&self) -> Result<()> {
+        let view = match (self.summary, self.cpu) {
+            (true, _) => View::Summary,
+            (_, true) => View::Cpu,
+            _ => View::Matrix,
+        };
+        run(self.color, view)
+    }
+}
 #[derive(Clone, Copy, PartialEq)]
 pub enum View {
     Matrix,

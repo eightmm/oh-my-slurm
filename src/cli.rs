@@ -99,6 +99,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "GPU and CPU allocation by user and node, with pending reasons")]
+    Alloc(crate::quickview::Options),
     #[command(about = "My failed/stopped allocations ending in a rolling time window")]
     Failures(FailureOptions),
     #[command(about = "Pending jobs by numeric priority, with reasons and wait times")]
@@ -1544,6 +1546,7 @@ pub fn run(args: Args) -> Result<i32> {
         Some(Command::Welcome(options)) => crate::welcome::run(options),
         Some(Command::Guide(options)) => crate::guide::run(options),
         Some(Command::Failures(options)) => failures(options),
+        Some(Command::Alloc(options)) => options.run().map(|()| 0),
         Some(Command::Queue(options)) => queue(options),
         Some(Command::Explain { jobid, json }) => {
             if !scheduler::valid_job_id(&jobid) {
