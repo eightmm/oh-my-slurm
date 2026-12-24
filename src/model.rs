@@ -126,7 +126,9 @@ model!(Node {
     cpu_alloc: String = String::new(), cpu_load: String = String::new(),
     mem_total: String = String::new(), mem_free: String = String::new(), mem_alloc: String = String::new(),
     cpu_power: String = String::new(), ram_power: String = String::new(), sys_power: String = String::new(),
-    gres: String = String::new(), gpus: Vec<Gpu> = Vec::new(), jobs: Vec<Job> = Vec::new(),
+    gres: String = String::new(), gres_used: String = String::new(),
+    cpus_usable: String = String::new(), mem_reserved: String = String::new(),
+    gpus: Vec<Gpu> = Vec::new(), jobs: Vec<Job> = Vec::new(),
     error: String = String::new(), mem_used: String = String::new(), mem_avail: String = String::new(),
     stale: bool = false, error_kind: String = String::new(), observed_at: f64 = 0.0,
     data_age_sec: f64 = -1.0, scheduler_age_sec: f64 = -1.0,
@@ -145,13 +147,53 @@ model!(SchedulerStatus {
     age_sec: f64 = -1.0
 });
 
+model!(Partition {
+    name: String = String::new(),
+    state: String = String::new(),
+    is_default: bool = false,
+    restricted: bool = false,
+    cpus_per_gpu: u32 = 0,
+    mem_per_gpu: u64 = 0,
+    max_cpus_per_node: u32 = 0,
+    max_mem_per_cpu: u64 = 0,
+    max_time: String = String::new(),
+    allow_qos: String = String::new()
+});
+
+model!(Qos {
+    name: String = String::new(),
+    max_wall: String = String::new(),
+    gpus_per_job: u32 = 0,
+    gpus_per_user: u32 = 0,
+    jobs_per_user: u32 = 0
+});
+
+model!(Failures {
+    uid: i64 = -1,
+    count: u32 = 0,
+    jobid: String = String::new(),
+    outcome: String = String::new(),
+    ended: f64 = 0.0
+});
+
+// Zero limits mean unset/unlimited; zero timestamps mean never observed.
+model!(Policy {
+    observed_at: f64 = 0.0,
+    memory_scheduled: bool = true,
+    partitions: Vec<Partition> = Vec::new(),
+    qos: Vec<Qos> = Vec::new(),
+    failures_observed_at: f64 = 0.0,
+    failures: Vec<Failures> = Vec::new()
+});
+
 model!(Snapshot {
     version: u32 = 1, release: String = crate::VERSION.into(), build: String = crate::VERSION.into(),
     ts: String = String::new(), nodes: Vec<Node> = Vec::new(), jobs: Vec<Job> = Vec::new(),
     pending: Vec<PendingJob> = Vec::new(), stale_nodes: Vec<String> = Vec::new(),
     untrusted_payloads: BTreeMap<String, u32> = BTreeMap::new(),
     scheduler: SchedulerStatus = SchedulerStatus::default(), errors: String = String::new(),
-    collector: Value = Value::Null, controller: Value = Value::Null
+    collector: Value = Value::Null, controller: Value = Value::Null,
+    policy: Policy = Policy::default()
 });
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

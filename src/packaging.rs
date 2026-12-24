@@ -114,6 +114,14 @@ pub enum Action {
             help = "Administrative SSH account for legacy nodes; other accounts need noninteractive sudo"
         )]
         node_user: String,
+        #[arg(
+            long,
+            conflicts_with_all = ["no_login", "no_service"],
+            help = "Show the sgpu summary at SSH logins (default only for a first master installation)"
+        )]
+        login: bool,
+        #[arg(long, help = "Do not add the login summary; remove an unmodified one")]
+        no_login: bool,
     },
     #[command(hide = true)]
     NodeBootstrap {
@@ -988,6 +996,12 @@ fn uninstall(prefix: &Path, role: Role, no_service: bool) -> Result<()> {
             stop_background(prefix, role)?;
         }
     }
+    if role == Role::Master
+        && !no_service
+        && let Err(error) = crate::login::uninstall(&Default::default(), prefix)
+    {
+        eprintln!("Login screen not removed: {error}");
+    }
     let unit = prefix.join("units").join(unit_name(role));
     if fs::symlink_metadata(&unit).is_ok() {
         fs::remove_file(unit)?;
@@ -1024,6 +1038,19 @@ fn uninstall(prefix: &Path, role: Role, no_service: bool) -> Result<()> {
         }
     );
     Ok(())
+}
+
+/// Any earlier installation without a recorded master role, such as a legacy
+/// one, counts as an upgrade: its login screen is already the site's choice.
+fn first_master(prefix: &Path, public: &Path, service: &Path) -> Result<bool> {
+    if fs::symlink_metadata(service).is_ok() {
+        return Ok(false);
+    }
+    let roles = match fs::symlink_metadata(prefix) {
+        Ok(_) => manifest(prefix)?.roles,
+        Err(_) => BTreeSet::new(),
+    };
+    Ok(!roles.contains(&Role::Master) && (!roles.is_empty() || discover_prefix(public).is_none()))
 }
 
 fn mode_from_args(args: &[String]) -> Result<NodeMode> {
@@ -1319,9 +1346,27 @@ pub fn run(args: Args) -> Result<()> {
             no_service,
             local_only,
             node_user,
+            login,
+            no_login,
         } => {
+            if role != Role::Master && (login || no_login) {
+                return Err("login options apply only to the master role".into());
+            }
             let explicit = prefix.is_some();
             let prefix = prefix_path(prefix)?;
+            let login = if login {
+                crate::login::Choice::On
+            } else if no_login {
+                crate::login::Choice::Off
+            } else {
+                crate::login::Choice::Auto {
+                    fresh: first_master(
+                        &prefix,
+                        Path::new("/usr/local/bin"),
+                        &service_dir().join(unit_name(Role::Master)),
+                    )?,
+                }
+            };
             if !no_service {
                 preserve_service_settings(&prefix, role)?;
             }
@@ -1340,6 +1385,20 @@ pub fn run(args: Args) -> Result<()> {
                 false,
                 None,
             )?;
+            // Separate from the service transaction and before rollout: neither a
+            // login problem nor a failed node may undo or skip the other.
+            if role == Role::Master
+                && !no_service
+                && let Err(error) = crate::login::apply(
+                    &Default::default(),
+                    &prefix,
+                    Path::new("/usr/local/bin/sgpu"),
+                    &runtime::data_dir(),
+                    login,
+                )
+            {
+                eprintln!("Login screen not changed: {error}");
+            }
             if role == Role::Master && !no_service && !local_only && crate::update::enabled() {
                 let agent = fs::canonicalize(prefix.join("bin/sgpu-agent"))?;
                 let published = match crate::update::publish(&agent) {
@@ -1439,6 +1498,49 @@ mod tests {
             old.join("bin/sgpu")
         );
         assert_eq!(fs::read(old.join("bin/sgpu")).unwrap(), b"\x7fELFold");
+    }
+    #[test]
+    fn only_a_host_without_an_earlier_master_counts_as_a_first_installation() {
+        let tmp = tempfile::tempdir().unwrap();
+        runtime::secure_dir(tmp.path(), 0o755).unwrap();
+        let (prefix, public) = (tmp.path().join("app"), tmp.path().join("public"));
+        let service = tmp.path().join("collector.service");
+        fs::create_dir(&public).unwrap();
+        assert!(first_master(&prefix, &public, &service).unwrap());
+        write_owned(&prefix.join("bin/sgpu"), b"\x7fELFfixture");
+        symlink(prefix.join("bin/sgpu"), public.join("sgpu")).unwrap();
+        for (roles, first) in [
+            (r#"["node"]"#, true),
+            (r#"["master","node"]"#, false),
+            // Fully uninstalled: nothing is left to upgrade.
+            ("[]", true),
+        ] {
+            write_owned(
+                &prefix.join(".sgpu-native-install"),
+                format!(r#"{{"version":1,"roles":{roles}}}"#).as_bytes(),
+            );
+            assert_eq!(
+                first_master(&prefix, &public, &service).unwrap(),
+                first,
+                "{roles}"
+            );
+        }
+        // A legacy collector may outlive a node-first migration of its host.
+        write_owned(
+            &prefix.join(".sgpu-native-install"),
+            br#"{"version":1,"roles":["node"]}"#,
+        );
+        write_owned(&service, b"[Service]");
+        assert!(!first_master(&prefix, &public, &service).unwrap());
+        fs::remove_file(&service).unwrap();
+        // A legacy wrapper has no manifest but is still an existing installation.
+        fs::remove_file(prefix.join(".sgpu-native-install")).unwrap();
+        let body = format!(
+            "#!/bin/bash\nexec \"{}/.venv/bin/sgpu\" \"$@\"\n",
+            prefix.display()
+        );
+        write_owned(&prefix.join("bin/sgpu"), body.as_bytes());
+        assert!(!first_master(&prefix, &public, &service).unwrap());
     }
     #[test]
     fn previous_wrappers_are_discovered_for_symlink_and_regular_entries() {

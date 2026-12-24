@@ -328,6 +328,20 @@ fn native_upgrades_role_removal_and_missing_artifacts_preserve_data() {
     let root = tempfile::tempdir().unwrap();
     runtime::secure_dir(root.path(), 0o700).unwrap();
     let prefix = root.path().join("install prefix");
+    let login = || {
+        ["/etc/profile.d/sgpu-login.sh", "/etc/sgpu/welcome.json"].map(|path| fs::read(path).ok())
+    };
+    let login_before = login();
+    for invalid in [
+        ["--no-service", "--login", "--role", "master"],
+        ["--local-only", "--login", "--role", "node"],
+        ["--local-only", "--no-login", "--role", "node"],
+    ] {
+        let mut args = vec!["install", "--prefix", prefix.to_str().unwrap()];
+        args.extend(invalid);
+        assert!(!run(root.path(), &args).status.success());
+        assert!(!prefix.exists());
+    }
     success(install(root.path(), &prefix, &source(), "master"));
     let first = fs::read_link(prefix.join("current")).unwrap();
     for name in NAMES {
@@ -383,6 +397,7 @@ fn native_upgrades_role_removal_and_missing_artifacts_preserve_data() {
     assert!(fs::symlink_metadata(prefix.join("current")).is_err());
     assert!(!root.path().join("agents").exists());
     assert!(!root.path().join(".profile").exists());
+    assert_eq!(login(), login_before, "--no-service must not touch logins");
 }
 #[test]
 #[ignore = "requires root; scripts/check.sh runs these with sudo when available"]

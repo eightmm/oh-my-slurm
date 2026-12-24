@@ -18,6 +18,7 @@ pub enum Program {
     Squeue,
     Scontrol,
     Sacct,
+    Sacctmgr,
     Scancel,
     NvidiaSmi,
     Ipmitool,
@@ -30,6 +31,7 @@ impl Program {
             Self::Squeue => "squeue",
             Self::Scontrol => "scontrol",
             Self::Sacct => "sacct",
+            Self::Sacctmgr => "sacctmgr",
             Self::Scancel => "scancel",
             Self::NvidiaSmi => "nvidia-smi",
             Self::Ipmitool => "ipmitool",
@@ -81,9 +83,10 @@ pub(crate) fn run_with_env(
     }
     command.envs(environment.iter().copied());
     let result = capture(&mut command, timeout, 64 * 1024 * 1024);
-    let label = match (program, args.contains(&"node")) {
-        (Program::Scontrol, true) => "scontrol_nodes",
-        (Program::Scontrol, false) => "scontrol_jobs",
+    let label = match program {
+        Program::Scontrol if args.contains(&"node") => "scontrol_nodes",
+        Program::Scontrol if args.contains(&"partition") => "scontrol_partitions",
+        Program::Scontrol => "scontrol_jobs",
         _ => program.name(),
     };
     let mut stats = STATS

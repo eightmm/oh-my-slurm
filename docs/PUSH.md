@@ -223,7 +223,7 @@ unit. Credentials stay in the private Slack configuration.
 | `AGENT_UPDATE_STATE_DIR` | `/var/lib/sgpu-agent` | Local release cache and rollback state; explicit runtime directory takes precedence over default |
 | `REFRESH_SEC` / `COLLECTOR_SEC` | `3` / `3` | UI / collector cadence |
 | `SCHEDULER_SEC` / `SCHEDULER_MAX_AGE_SEC` | collector cadence / `30` | Background scheduler cadence / maximum age |
-| `MEM_REFRESH_SEC` | `15` | Scheduler AllocMem query cadence |
+| `MEM_REFRESH_SEC` | `15` | Node memory and GPU-use query cadence; above 30, login GPU counts become unknown between queries |
 | `AGENT_SEC` / `CPU_AGENT_SEC` | `3` / `20` | GPU / CPU publisher cadence |
 | `AGENT_MAX_AGE_SEC` / `AGENT_MAX_BYTES` | `45` / `1048576` | Payload freshness / byte limit |
 | `AGENT_CMD_TIMEOUT_SEC` | `40` | Local agent command timeout |

@@ -10,11 +10,61 @@ sgpu welcome                       # Cluster and my jobs
 sgpu welcome --scope cluster       # Public overview, safe for shared MOTD
 sgpu welcome --scope personal      # Actual executing account's jobs only
 sgpu welcome --width 60 --color never
+sgpu guide                         # Partitions, limits, examples, rules, contact
 ```
+
+The personal part starts with problems that need action and stays silent otherwise:
+failed jobs that ended in the last 24 hours, running jobs within one hour of their
+time limit, and pending jobs that cannot start as submitted. Cancelled jobs are not
+counted.
+
+The cluster part lists GPUs that are free now, with a submit command. A GPU counts
+as free only when its node also has the partition's default CPUs and RAM per GPU
+(`DefCpuPerGPU`, `DefMemPerGPU`) left. Counts use Slurm allocations, so priority,
+reservations and account limits can still delay a job.
+
+The collector reads partition and QOS limits and 24-hour failure counts every five
+minutes in the background. It publishes each account's failure count with the latest
+job ID and outcome in the shared snapshot. `SLURM_GPU_TUI_SACCT_SEC=0` turns off these
+QOS and failure queries. Without accounting, or when `PrivateData` hides jobs in Slurm or slurmdbd,
+the failure lines are omitted.
 
 Shared MOTD is cached across accounts. Use `--scope cluster` there; put personal
 summaries in the user's interactive shell. The executing account comes from its
 numeric identity, not `$USER`. Job details and logs are never printed.
+
+## Installed login screen
+
+A first master installation adds `/etc/profile.d/sgpu-login.sh`. It runs
+`sgpu welcome` once per interactive SSH login of a normal account. It prints nothing
+for root, remote commands, file transfers, nested shells, tmux or screen, and it stops
+after two seconds (plus one second to kill) if storage is slow.
+
+Upgrades never add a login screen by themselves:
+
+```bash
+sudo bash scripts/install.sh --login       # Add it to an existing installation
+sudo bash scripts/install.sh --no-login    # Install without it, or remove it
+sudo touch /etc/sgpu/login.off             # Turn it off without reinstalling
+```
+
+The hook stays silent while another login screen is active, so two never appear. It
+looks for `/etc/profile.d/*.sh` names containing `login`, `motd`, `banner` or
+`welcome`, and for an executable `*sgpu*` script in `/etc/update-motd.d`. The installer
+and `sgpu doctor` name the script it found. A screen with another name is not detected;
+use `--no-login` there. To switch, rename the old script so that it no longer ends in
+`.sh`, and open a new session before closing the current one:
+
+```bash
+sudo mv /etc/profile.d/login-info.sh /etc/profile.d/login-info.sh.disabled
+```
+
+The installer creates an empty `/etc/sgpu/welcome.json` when none exists and never
+changes an existing one. A hook edited by hand is kept and reported, not updated.
+A hook problem is a warning and does not fail the installation. Uninstalling the master
+role removes an unedited hook and keeps `/etc/sgpu`. The hook is also silent when
+users cannot open `/etc/sgpu`. It shows a snapshot only when root or the user's own account wrote it. Compute nodes get no hook because they have no
+local snapshot.
 
 ## Optional shared MOTD
 
@@ -30,7 +80,8 @@ existing site notices, quota warnings and SSH/job-adoption rules when replacing 
 site hook. The example probes `welcome` and `timeout` capabilities: it uses a two-second limit
 with a one-second kill grace when `-k` works, or a two-second `KILL` limit when
 only `-s` works. It quietly skips the overview without a supported timer. It
-does not change SSH, PAM or scheduler policy. Hook installation is opt-in.
+does not change SSH, PAM or scheduler policy. While it is executable, the installed
+login screen above stays silent.
 Other distributions can use an interactive-shell hook below; creating this
 directory alone does not configure PAM to use it.
 
@@ -41,9 +92,15 @@ Optional `/etc/sgpu/welcome.json`:
   "title": "Research cluster",
   "notice_file": "/etc/sgpu/notice",
   "guide": "/path/to/cluster-guide.md",
-  "hints": ["Apps: module avail | module help NAME", "After a job: seff JOBID"]
+  "hints": ["Apps: module avail | module help NAME", "After a job: seff JOBID"],
+  "rules": ["Do not compute on the login node"],
+  "submit": ["GPU partitions set CPUs and RAM from the GPU count"],
+  "contact": "Cluster administrators"
 }
 ```
+
+`rules`, `submit` and `contact` appear only in `sgpu guide`. Partition and QOS limits
+come from Slurm, so do not repeat them here.
 
 Display configuration and notice files must be root-owned, world-readable,
 regular files, at most 8 KiB, and not writable by other accounts. Symlinks are

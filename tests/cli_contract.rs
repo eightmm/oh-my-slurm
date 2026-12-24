@@ -190,6 +190,8 @@ fn welcome_uses_only_fresh_cached_data_and_keeps_shared_and_personal_output_sepa
     }
     fs::remove_file(fixture.data.join("data.json")).unwrap();
     assert!(successful(fixture.run(&["welcome"])).contains("Snapshot unavailable"));
+    let guide = successful(fixture.run(&["guide"]));
+    assert!(guide.contains("not published") && guide.contains("chkfail"));
     assert!(!fixture.root.path().join("calls").exists());
 }
 

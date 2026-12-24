@@ -294,17 +294,10 @@ fn allocation_tone(used: u64, total: u64) -> Tone {
     }
 }
 fn admitting(state: &str) -> bool {
-    let state = state.to_ascii_lowercase();
-    !state.contains('*')
-        && ![
-            "down", "drain", "fail", "maint", "reserv", "planned", "power", "reboot", "unknown",
-        ]
-        .iter()
-        .any(|flag| state.contains(flag))
-        && matches!(
-            state.split('+').next().unwrap_or(""),
-            "idle" | "mix" | "mixed" | "alloc" | "allocated"
-        )
+    // Backfill reservations: `planned`, or a `-` suffix such as `mixed-`.
+    rules::accepting(state)
+        && !state.ends_with('-')
+        && !state.to_ascii_lowercase().contains("planned")
 }
 #[derive(Clone, Copy)]
 struct TableContext<'a> {
@@ -986,6 +979,8 @@ mod tests {
             "idle*",
             "unknown",
             "completing",
+            "mixed-",
+            "planned",
         ] {
             assert!(!admitting(state), "{state}");
         }
