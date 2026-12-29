@@ -252,6 +252,33 @@ fn write_at(
     mode: u32,
     durable: bool,
 ) -> Result<()> {
+    write_owned_at(dir, name, bytes, mode, durable, None)
+}
+
+pub(crate) fn publish_private(dir: &Path, name: &str, uid: u32, bytes: &[u8]) -> Result<()> {
+    let dir = open_directory(dir)?;
+    check_directory(&dir, false)?;
+    if name.contains('/') || uid == u32::MAX || (euid() != 0 && euid() != uid) {
+        return Err("invalid private publication".into());
+    }
+    write_owned_at(
+        &dir,
+        std::ffi::OsStr::new(name),
+        bytes,
+        0o600,
+        false,
+        Some(uid),
+    )
+}
+
+fn write_owned_at(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    bytes: &[u8],
+    mode: u32,
+    durable: bool,
+    owner: Option<u32>,
+) -> Result<()> {
     let target = CString::new(name.as_bytes())?;
     // Shared writers on different hosts can have the same PID and sequence.
     let namespace = TEMP_NAMESPACE.get_or_init(|| RandomState::new().hash_one(()));
@@ -283,6 +310,13 @@ fn write_at(
     let result = (|| -> Result<()> {
         file.write_all(bytes)?;
         if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // Transfer only the completed private file, never a path supplied by the reader.
+        if let Some(uid) = owner
+            && uid != euid()
+            && unsafe { libc::fchown(file.as_raw_fd(), uid, !0) } != 0
+        {
             return Err(io::Error::last_os_error().into());
         }
         if durable {
@@ -407,6 +441,12 @@ fn load_snapshot(max_age: Option<f64>, trusted: bool) -> Result<Snapshot> {
     let snapshot: Snapshot = serde_json::from_value(raw)?;
     if snapshot.version != 1 {
         return Err("unsupported snapshot version".into());
+    }
+    if let Some(max) = max_age {
+        let stamp = chrono::DateTime::parse_from_rfc3339(&snapshot.ts)?;
+        if !(-5.0..=max).contains(&(now() - stamp.timestamp_millis() as f64 / 1000.0)) {
+            return Err("collector snapshot timestamp is stale".into());
+        }
     }
     Ok(snapshot)
 }
@@ -708,6 +748,13 @@ mod tests {
         let original = NfsIdentity::current();
         let tmp = tempfile::tempdir().unwrap();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o1777)).unwrap();
+        let private = tmp.path().join("private");
+        secure_dir(&private, 0o755).unwrap();
+        publish_private(&private, "stats-65534.json", 65534, b"stats").unwrap();
+        let (contents, meta) =
+            read_regular(&private.join("stats-65534.json"), 32, Some(65534)).unwrap();
+        assert_eq!(contents, b"stats");
+        assert_eq!(meta.mode() & 0o777, 0o600);
         let dir = open_directory(tmp.path()).unwrap();
         fs::write(tmp.path().join("root-owned"), b"keep").unwrap();
         fs::write(tmp.path().join("root-empty"), b"").unwrap();

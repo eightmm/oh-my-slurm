@@ -378,6 +378,13 @@ impl Collector {
                     }
                 }
             }
+            for gpu in &mut node.gpus {
+                for id in gpu.pid_jobid.values_mut() {
+                    if let Some(alias) = sample.records.aliases.get(id) {
+                        id.clone_from(alias);
+                    }
+                }
+            }
             scheduler::reconcile_records(
                 sample
                     .records
@@ -778,7 +785,7 @@ impl Backfill {
                         Err(error) => {
                             self.failures += 1;
                             eprintln!(
-                                "[collector] accounting backfill failed ({}/3): {error}",
+                                "[collector] accounting backfill failed (attempt {}): {error}",
                                 self.failures
                             );
                         }
@@ -794,7 +801,7 @@ impl Backfill {
         let interval = runtime::env_seconds("SLURM_GPU_TUI_SACCT_SEC", 3600.0, 0.0);
         if interval <= 0.0
             || self.receiver.is_some()
-            || self.failures >= 3
+            || (self.failures >= 3 && now - self.last_attempt < interval.max(900.0))
             || now - json_number(&store.raw["sacct_ts"]).unwrap_or(0.0) < interval
             || now - self.last_attempt < interval.min(900.0)
         {
@@ -872,6 +879,8 @@ pub fn run(args: Args) -> Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGTERM, stopped.clone())?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, stopped.clone())?;
     let mut collector = Collector::new(config.clone());
+    let mut trends = crate::trends::Recorder::open(&config.state);
+    let mut history = crate::analytics::History::open(&config.state);
     let mut controller = crate::host::Sampler::default();
     let mut storage = StoragePump::new();
     let mut policy = crate::policy::Pump::default();
@@ -925,6 +934,18 @@ pub fn run(args: Args) -> Result<()> {
                 })
             })
             .collect();
+        // Keep the allocation identity even when public job details are disabled.
+        let starts = sample
+            .jobs
+            .iter()
+            .filter(|j| j.uid >= 0)
+            .filter_map(|j| {
+                let start =
+                    scheduler::detail_field(sample.records.details.get(&j.jobid)?, "StartTime");
+                (!matches!(start.as_str(), "" | "Unknown" | "N/A"))
+                    .then(|| (j.jobid.clone(), start))
+            })
+            .collect();
         let mut snapshot = collector.fold(sample, runtime::now());
         let monotonic = epoch.elapsed().as_secs_f64();
         snapshot.controller = controller.sample(monotonic, runtime::now());
@@ -946,6 +967,9 @@ pub fn run(args: Args) -> Result<()> {
             policy.poll(monotonic);
             policy.value.clone()
         };
+        let stamp = runtime::now();
+        history.observe(&snapshot, stamp, &starts);
+        trends.observe(&snapshot, stamp);
         scripts.update(&mut snapshot.jobs, snapshot.errors.is_empty());
         phases.insert("collect", cycle.elapsed().as_secs_f64());
         let start = Instant::now();
@@ -962,6 +986,8 @@ pub fn run(args: Args) -> Result<()> {
         if let Err(error) = collector.checkpoint(epoch.elapsed().as_secs_f64(), args.once) {
             eprintln!("[collector] state checkpoint failed: {error}");
         }
+        history.save(monotonic, false);
+        trends.save(monotonic, false);
         phases.insert("usage", start.elapsed().as_secs_f64());
         snapshot.collector = diagnostics.clone();
         let start = Instant::now();
@@ -1006,6 +1032,8 @@ pub fn run(args: Args) -> Result<()> {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    history.save(epoch.elapsed().as_secs_f64(), true);
+    trends.save(epoch.elapsed().as_secs_f64(), true);
     collector.checkpoint(epoch.elapsed().as_secs_f64(), true)?;
     match std::fs::remove_file(config.data.join("collector.pid")) {
         Ok(()) => (),

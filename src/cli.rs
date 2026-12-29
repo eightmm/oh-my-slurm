@@ -66,6 +66,51 @@ fn highlight_user(value: &str) -> std::result::Result<String, String> {
 }
 #[derive(Subcommand)]
 pub enum Command {
+    /// Export the node roster to CSV on stdout.
+    Export {
+        #[arg(long, default_value = "")]
+        partition: String,
+    },
+    /// Published partition, QOS and personal account limits.
+    Limits {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Usable capacity and largest single-node fit.
+    Free(crate::views::Options),
+    /// Node roster and allocation headroom.
+    Nodes(crate::views::Options),
+    /// GPU cards by utilization.
+    Top(crate::views::Options),
+    /// GPU measurements and health by severity.
+    Health(crate::views::Options),
+    /// Follow published capacity or hardware changes. JSON emits one object per line.
+    Watch(crate::views::Watch),
+    /// Running and pending members of an array.
+    Array(crate::views::Array),
+    /// Follow a job's dependency chain in the published queue.
+    Deps(crate::analytics::JobOptions),
+    /// Pending jobs in priority order.
+    Priority(QueueOptions),
+
+    /// Workload by local hour, day, GPU model and partition.
+    Trends(crate::trends::Window),
+    /// Recent node, scheduler and GPU health transitions.
+    Events(crate::trends::Window),
+    /// Sampled GPU energy by day, model and device.
+    Energy(crate::trends::Window),
+
+    /// Check SBATCH directives statically, without running or submitting.
+    Check(crate::advice::Check),
+    /// Suggest single-task resource sizing from a sampled job.
+    Recommend(crate::analytics::JobOptions),
+    /// Compare sampled means and peaks of two personal jobs.
+    Compare(crate::advice::Compare),
+
+    /// Sampled resource statistics for one of your jobs.
+    Stats(crate::analytics::JobOptions),
+    /// Correlate accounting, resource samples and private log signatures.
+    Diagnose(crate::analytics::JobOptions),
     Version,
     Json,
     Once,
@@ -132,7 +177,30 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Wait for aggregate capacity or one placement (--same-node).
     WaitFree {
+        #[arg(long)]
+        same_node: bool,
+        #[arg(long,default_value="1",value_parser=positive)]
+        nodes: usize,
+        #[arg(long,default_value="1",value_parser=positive)]
+        stable: usize,
+        #[arg(long,value_parser=positive)]
+        timeout: Option<usize>,
+        #[arg(long, default_value = "")]
+        model: String,
+        #[arg(long, default_value = "")]
+        qos: String,
+        #[arg(long, default_value = "")]
+        exclude: String,
+        #[arg(long,default_value="0",value_parser=resource)]
+        vram: f64,
+        #[arg(long,default_value="0",value_parser=resource)]
+        ram: f64,
+        #[arg(long, default_value_t = 0)]
+        cpus: u32,
+        #[arg(long,value_parser=["slack","bell"])]
+        notify: Option<String>,
         #[arg(default_value="1",value_parser=positive)]
         count: usize,
         #[arg(long, default_value = "")]
@@ -141,6 +209,12 @@ pub enum Command {
         interval: usize,
     },
     Fit {
+        #[arg(long, default_value = "")]
+        qos: String,
+        #[arg(long, default_value = "")]
+        exclude: String,
+        #[arg(long)]
+        no_pin: bool,
         #[arg(default_value="1",value_parser=positive)]
         count: usize,
         #[arg(long,default_value="0",value_parser=resource)]
@@ -230,10 +304,7 @@ pub struct QueueOptions {
     pub color: crate::terminal::ColorMode,
 }
 pub fn queue(options: QueueOptions) -> Result<i32> {
-    let data = snapshot()?;
-    if !data.errors.is_empty() {
-        return Err(format!("scheduler queue unavailable: {}", data.errors).into());
-    }
+    let data = checked(snapshot()?)?;
     let user = if options.mine {
         current_user()
     } else {
@@ -253,6 +324,26 @@ pub fn queue(options: QueueOptions) -> Result<i32> {
 
 pub fn normalize(mut args: Vec<String>) -> Vec<String> {
     const VERBS: &[&str] = &[
+        "check",
+        "recommend",
+        "compare",
+        "trends",
+        "events",
+        "energy",
+        "limits",
+        "export",
+        "free",
+        "nodes",
+        "top",
+        "health",
+        "watch",
+        "array",
+        "deps",
+        "priority",
+        "stats",
+        "diagnose",
+        "guide",
+        "alloc",
         "version",
         "json",
         "once",
@@ -296,6 +387,11 @@ pub fn normalize(mut args: Vec<String>) -> Vec<String> {
         }
         if [
             "--partition",
+            "--qos",
+            "--exclude",
+            "--stable",
+            "--timeout",
+            "--notify",
             "--model",
             "--user",
             "--interval",
@@ -337,6 +433,20 @@ pub fn snapshot() -> Result<Snapshot> {
     Ok(Collector::new(config).fold(sample, runtime::now()))
 }
 
+pub fn checked(data: Snapshot) -> Result<Snapshot> {
+    if !data.errors.is_empty()
+        || !data.scheduler.error.is_empty()
+        || data.scheduler.job_backend == "unavailable"
+    {
+        return Err(format!(
+            "scheduler unavailable: {} {}",
+            terminal_safe(&data.errors),
+            terminal_safe(&data.scheduler.error)
+        )
+        .into());
+    }
+    Ok(data)
+}
 pub fn once(data: &Snapshot) -> String {
     let metric = |raw: &str, available| {
         if available && number(raw).is_some_and(|value| value >= 0.0) {
@@ -445,6 +555,15 @@ pub struct FitRequest<'a> {
     pub json: bool,
 }
 pub fn fit(data: &Snapshot, request: FitRequest<'_>) -> (String, i32) {
+    fit_with(data, request, "", "", false)
+}
+fn fit_with(
+    data: &Snapshot,
+    request: FitRequest<'_>,
+    qos: &str,
+    exclude: &str,
+    no_pin: bool,
+) -> (String, i32) {
     let FitRequest {
         count,
         vram,
@@ -491,97 +610,36 @@ pub fn fit(data: &Snapshot, request: FitRequest<'_>) -> (String, i32) {
     };
     let effective_vram = if cpu_only { 0.0 } else { vram };
     let effective_model = if cpu_only { "" } else { model };
-    let mut results = rules::fit(
-        &data.nodes,
-        effective_gpus,
-        effective_vram,
-        effective_model,
-        cpus,
-        ram,
-        partition,
+    let plan = crate::placement::plan(
+        data,
+        crate::placement::Demand {
+            gpus: effective_gpus,
+            vram: effective_vram,
+            model: effective_model,
+            qos,
+            exclude,
+            cpus,
+            ram,
+            partition,
+        },
+        nodes,
     );
+    let results = plan.results;
     let node_by_name = |name: &str| data.nodes.iter().find(|n| n.name == name);
     let free_cpus = |name: &str| {
-        node_by_name(name).and_then(|node| {
-            number(&node.cpus)
-                .zip(number(&node.cpu_alloc))
-                .filter(|(t, a)| *t >= 0.0 && *a >= 0.0)
-                .map(|(t, a)| (t - a).max(0.0))
-        })
+        node_by_name(name)
+            .and_then(rules::spare_cpus)
+            .map(f64::from)
     };
     let free_ram_gib = |name: &str| {
-        node_by_name(name).and_then(|node| {
-            number(&node.scheduler_mem_total)
-                .zip(number(&node.mem_alloc))
-                .filter(|(t, a)| *t >= 0.0 && *a >= 0.0)
-                .map(|(t, a)| (t - a).max(0.0) / 1024.0)
-        })
+        node_by_name(name)
+            .and_then(rules::spare_ram)
+            .map(|v| v as f64 / 1024.)
     };
-    results.sort_by(|a, b| {
-        if cpu_only {
-            let a_gpu = node_by_name(&a.node).is_some_and(|n| n.has_gpu);
-            let b_gpu = node_by_name(&b.node).is_some_and(|n| n.has_gpu);
-            a_gpu
-                .cmp(&b_gpu)
-                .then_with(|| {
-                    free_cpus(&a.node)
-                        .unwrap_or(f64::INFINITY)
-                        .total_cmp(&free_cpus(&b.node).unwrap_or(f64::INFINITY))
-                })
-                .then(a.node.cmp(&b.node))
-        } else {
-            a.free_gpus.cmp(&b.free_gpus).then(a.node.cmp(&b.node))
-        }
-    });
     let hits: Vec<_> = results.iter().filter(|r| r.eligible).collect();
-    let satisfied = hits.len() >= nodes;
+    let satisfied = plan.chosen.len() == nodes && nodes > 0;
     let sbatch = if satisfied {
-        let mut part = String::new();
-        let mut chosen: Vec<&rules::FitResult> = Vec::new();
-        if !partition.is_empty() {
-            chosen = hits.iter().copied().take(nodes).collect();
-            part = partition.to_string();
-        } else if nodes == 1 {
-            chosen = vec![hits[0]];
-            if let Some(node) = node_by_name(&hits[0].node) {
-                part = node.partition.split(',').next().unwrap_or("").to_string();
-            }
-        } else {
-            'outer: for r in &hits {
-                if let Some(node) = node_by_name(&r.node) {
-                    for p in node.partition.split(',').filter(|s| !s.is_empty()) {
-                        let matching: Vec<_> = hits
-                            .iter()
-                            .copied()
-                            .filter(|h| {
-                                node_by_name(&h.node)
-                                    .is_some_and(|dn| dn.partition.split(',').any(|np| np == p))
-                            })
-                            .take(nodes)
-                            .collect();
-                        if matching.len() >= nodes {
-                            part = p.to_string();
-                            chosen = matching;
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-            if chosen.is_empty() {
-                chosen = hits.iter().copied().take(nodes).collect();
-                let mut parts = Vec::new();
-                for r in &chosen {
-                    if let Some(node) = node_by_name(&r.node) {
-                        for p in node.partition.split(',').filter(|s| !s.is_empty()) {
-                            if !parts.contains(&p) {
-                                parts.push(p);
-                            }
-                        }
-                    }
-                }
-                part = parts.join(",");
-            }
-        }
+        let part = plan.partition;
         let mut command = vec!["sbatch".into()];
         if !part.is_empty() {
             command.extend(["-p".into(), part]);
@@ -592,15 +650,31 @@ pub fn fit(data: &Snapshot, request: FitRequest<'_>) -> (String, i32) {
         if !cpu_only {
             command.push(format!(
                 "--gres=gpu:{}{count}",
-                if model.is_empty() {
+                if model.is_empty()
+                    || !plan
+                        .chosen
+                        .iter()
+                        .all(
+                            |name| node_by_name(name).is_some_and(|n| rules::typed_gpus(&n.gres)
+                                .keys()
+                                .any(|k| k.eq_ignore_ascii_case(model)))
+                        )
+                {
                     String::new()
                 } else {
                     format!("{model}:")
                 }
             ));
         }
-        let chosen_names: Vec<_> = chosen.iter().map(|r| r.node.clone()).collect();
-        command.extend(["-w".into(), chosen_names.join(",")]);
+        if !no_pin {
+            command.extend(["-w".into(), plan.chosen.join(",")]);
+        }
+        if !exclude.is_empty() {
+            command.push(format!("--exclude={exclude}"));
+        }
+        if !qos.is_empty() {
+            command.push(format!("--qos={qos}"));
+        }
         if cpus > 0 {
             command.push(format!("--cpus-per-task={cpus}"));
         }
@@ -619,6 +693,24 @@ pub fn fit(data: &Snapshot, request: FitRequest<'_>) -> (String, i32) {
         None
     };
 
+    let alternatives = if !satisfied && (!effective_model.is_empty() || !partition.is_empty()) {
+        let alt = crate::placement::plan(
+            data,
+            crate::placement::Demand {
+                gpus: effective_gpus,
+                cpus,
+                ram,
+                vram: effective_vram,
+                qos,
+                exclude,
+                ..Default::default()
+            },
+            nodes,
+        );
+        alt.chosen
+    } else {
+        Vec::new()
+    };
     if json {
         let eligible_json: Vec<_> = hits
             .iter()
@@ -656,6 +748,8 @@ pub fn fit(data: &Snapshot, request: FitRequest<'_>) -> (String, i32) {
                 "partition": partition,
             },
             "satisfied": satisfied,
+            "selected":plan.chosen,"qos":qos,"excluded":exclude,"pinned":!no_pin,
+            "alternatives_without_model_or_partition":alternatives,
             "eligible_nodes": eligible_json,
             "skipped": skipped_json,
             "sbatch": sbatch,
@@ -674,6 +768,12 @@ pub fn fit(data: &Snapshot, request: FitRequest<'_>) -> (String, i32) {
         for row in results.iter().filter(|r| !r.eligible) {
             out.push_str(&format!("skip {}: {}\n", row.node, row.reasons.join(", ")));
         }
+    }
+    if !alternatives.is_empty() {
+        out.push_str(&format!(
+            "If model and partition are flexible, check {}\n",
+            terminal_safe(&alternatives.join(","))
+        ));
     }
     if hits.is_empty() {
         out.push_str("no node fits the requested resources right now\n");
@@ -708,6 +808,10 @@ pub fn fit(data: &Snapshot, request: FitRequest<'_>) -> (String, i32) {
         ));
     }
     let Some(sbatch) = sbatch else {
+        if hits.len() >= nodes {
+            out.push_str("\nno common partition fits all requested nodes\n");
+            return (out, 1);
+        }
         out.push_str(&format!(
             "\nonly {} of {nodes} requested nodes fit right now\n",
             hits.len()
@@ -1108,11 +1212,7 @@ pub fn query_job(jobid: &str) -> Result<scheduler::JobRecords> {
     ) {
         Ok(raw) => scheduler::parse_structured(&raw),
         Err(error) => {
-            let text = error.to_string().to_lowercase();
-            if (text.contains("unrecognized option") || text.contains("unknown option"))
-                && text.contains("json")
-                || text.contains("invalid option -- '-'")
-            {
+            if scheduler::json_unavailable(&error.to_string()) {
                 let sample = scheduler::Scheduler::default().sample();
                 if !sample.error.is_empty() {
                     return Err(sample.error.into());
@@ -1218,7 +1318,7 @@ pub fn resolve_log(jobid: &str, err: bool) -> Result<LogView> {
             "-X",
             "--noheader",
             "--parsable2",
-            "--format=JobIDRaw%256,UID,WorkDir%4096",
+            "--format=JobID%256,UID,WorkDir%4096",
         ],
         Duration::from_secs(10),
     ) && let Some((owner, workdir)) = raw
@@ -1374,12 +1474,23 @@ fn report(month: &str, json: bool) -> Result<i32> {
     }
     .ok_or("invalid report month")?;
     let end = next.pred_opt().unwrap().min(Local::now().date_naive());
+    if first > end {
+        return Err("future report month".into());
+    }
     let raw = usage::read().unwrap_or_else(|| json!({}));
     let (users, days) = usage::merge(&raw, |day| {
         day >= first.to_string().as_str() && day <= end.to_string().as_str()
     });
-    let history_rows =
-        history::query(&format!("{first}T00:00:00"), &format!("{end}T23:59:59"), "").ok();
+    let cluster = crate::trends::summary(&first.to_string(), &end.to_string()).ok();
+    let history_rows = history::query(
+        &format!("{first}T00:00:00"),
+        &format!("{}T00:00:00", end.succ_opt().ok_or("invalid month")?),
+        "",
+    )
+    .inspect_err(|e| {
+        eprintln!("Accounting unavailable: {}", terminal_safe(&e.to_string()));
+    })
+    .ok();
     if json {
         let mut sorted_users: Vec<_> = users.into_iter().collect();
         sorted_users.sort_by(|a, b| b.1.alloc.total_cmp(&a.1.alloc).then(a.0.cmp(&b.0)));
@@ -1415,6 +1526,7 @@ fn report(month: &str, json: bool) -> Result<i32> {
                         json!({
                             "jobs": values.len(),
                             "median_wait_sec": values[values.len() / 2],
+                            "p95_wait_sec":values[(values.len()*95).div_ceil(100)-1],
                             "max_wait_sec": values.last().copied().unwrap_or(0.0),
                         }),
                     )
@@ -1429,6 +1541,7 @@ fn report(month: &str, json: bool) -> Result<i32> {
             serde_json::to_string_pretty(&json!({
                 "version": 1,
                 "month": month,
+                "cluster":cluster,
                 "first": first.to_string(),
                 "end": end.to_string(),
                 "users": users_json,
@@ -1469,19 +1582,36 @@ fn report(month: &str, json: bool) -> Result<i32> {
         };
         println!("| {day} | {:.0}h | {busy} |", t.alloc / 3600.0);
     }
+    if let Some(c) = cluster {
+        let t = &c["total"];
+        println!(
+            "\n## GPU telemetry\n\nObserved GPU-hours {:.2} · power coverage {:.2} GPU-hours · energy {} kWh · hot {:.2} GPU-hours · {} events",
+            t["observed_gpu_h"].as_f64().unwrap_or_default(),
+            t["power_gpu_h"].as_f64().unwrap_or_default(),
+            t["energy_kwh"]
+                .as_f64()
+                .map(|x| format!("{x:.2}"))
+                .unwrap_or_else(|| "unknown".into()),
+            t["hot_gpu_h"].as_f64().unwrap_or_default(),
+            c["events"].as_array().map_or(0, Vec::len)
+        );
+    }
     if let Some(rows) = history_rows {
         let (states, waits) = history::summaries(&rows);
         println!("\n## Job outcomes\n\n| outcome | jobs | GPU-hours |\n|---|---:|---:|");
         for (state, (count, seconds)) in states {
             println!("| {state} | {count} | {:.1} |", seconds / 3600.0);
         }
-        println!("\n## Queue wait\n\n| partition | jobs | median | max |\n|---|---:|---:|---:|");
+        println!(
+            "\n## Queue wait\n\n| partition | jobs | median | p95 | max |\n|---|---:|---:|---:|---:|"
+        );
         for (part, values) in waits {
             println!(
-                "| {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} |",
                 terminal_safe(&part).replace('|', "\\|"),
                 values.len(),
                 rules::span(values[values.len() / 2] as u64),
+                rules::span(values[(values.len() * 95).div_ceil(100) - 1] as u64),
                 rules::span(*values.last().unwrap() as u64)
             );
         }
@@ -1530,6 +1660,30 @@ fn text_table(headers: &[&str], rows: &[Vec<String>]) -> String {
 pub fn run(args: Args) -> Result<i32> {
     match args.command {
         None => crate::ui::run(args.highlight_user),
+        Some(Command::Check(o)) => crate::advice::check(o),
+        Some(Command::Recommend(o)) => crate::advice::recommend(o),
+        Some(Command::Compare(o)) => crate::advice::compare(o),
+        Some(Command::Trends(o)) => crate::trends::view(o, "trends"),
+        Some(Command::Events(o)) => crate::trends::view(o, "events"),
+        Some(Command::Energy(o)) => crate::trends::view(o, "energy"),
+        Some(Command::Limits { json }) => crate::views::limits(json),
+        Some(Command::Export { partition }) => crate::views::run(
+            crate::views::Options {
+                partition,
+                json: false,
+            },
+            "export",
+        ),
+        Some(Command::Free(o)) => crate::views::run(o, "free"),
+        Some(Command::Nodes(o)) => crate::views::run(o, "nodes"),
+        Some(Command::Top(o)) => crate::views::run(o, "top"),
+        Some(Command::Health(o)) => crate::views::run(o, "health"),
+        Some(Command::Watch(o)) => crate::views::watch(o),
+        Some(Command::Array(o)) => crate::views::array(o),
+        Some(Command::Deps(o)) => crate::views::deps(o),
+        Some(Command::Priority(o)) => queue(o),
+        Some(Command::Stats(o)) => crate::analytics::stats(o),
+        Some(Command::Diagnose(o)) => crate::analytics::diagnose(o),
         Some(Command::Version) => {
             println!("sgpu {} (build {})", crate::VERSION, crate::VERSION);
             Ok(0)
@@ -1552,7 +1706,7 @@ pub fn run(args: Args) -> Result<i32> {
             if !scheduler::valid_job_id(&jobid) {
                 return Err("invalid job ID".into());
             }
-            let data = snapshot()?;
+            let data = checked(snapshot()?)?;
             let job = data
                 .pending
                 .iter()
@@ -1621,7 +1775,7 @@ pub fn run(args: Args) -> Result<i32> {
             Ok(0)
         }
         Some(Command::Users { json }) => {
-            let data = runtime::read_snapshot(Some(30.0))?;
+            let data = checked(runtime::read_snapshot(Some(30.0))?)?;
             let mut users = crate::users::summarize(&data, runtime::now(), "", "");
             users.sort_by(|a, b| b.gpus.cmp(&a.gpus).then(a.name.cmp(&b.name)));
             if json {
@@ -1662,7 +1816,7 @@ pub fn run(args: Args) -> Result<i32> {
         }
         Some(Command::Waste { verbose, json }) => {
             let rows = rules::waste(
-                &snapshot()?.nodes,
+                &checked(snapshot()?)?.nodes,
                 runtime::env_seconds("SLURM_GPU_TUI_WASTE_MIN_SEC", 600.0, 0.0) as u64,
             );
             if json {
@@ -1761,6 +1915,7 @@ pub fn run(args: Args) -> Result<i32> {
                             json!({
                                 "jobs": values.len(),
                                 "median_wait_sec": values[values.len() / 2],
+                            "p95_wait_sec":values[(values.len()*95).div_ceil(100)-1],
                                 "max_wait_sec": values.last().copied().unwrap_or(0.0),
                             }),
                         )
@@ -1787,6 +1942,9 @@ pub fn run(args: Args) -> Result<i32> {
             json,
         ),
         Some(Command::Fit {
+            qos,
+            exclude,
+            no_pin,
             count,
             vram,
             partition,
@@ -1798,7 +1956,7 @@ pub fn run(args: Args) -> Result<i32> {
             nodes,
             json,
         }) => {
-            let (text, status) = fit(
+            let (text, status) = fit_with(
                 &snapshot()?,
                 FitRequest {
                     count,
@@ -1812,13 +1970,16 @@ pub fn run(args: Args) -> Result<i32> {
                     nodes,
                     json,
                 },
+                &qos,
+                &exclude,
+                no_pin,
             );
             print!("{text}");
             Ok(status)
         }
         Some(Command::Me { json }) => {
             let user = current_user();
-            let mut data = snapshot()?;
+            let mut data = checked(snapshot()?)?;
             data.jobs.retain(|j| j.user == user);
             data.pending.retain(|j| j.user == user);
             let waste: Vec<_> = rules::waste(
@@ -1858,7 +2019,7 @@ pub fn run(args: Args) -> Result<i32> {
                     "#{} RUNNING {} CPU · {} GPU · {} · {}",
                     job.jobid,
                     job.cpu_count,
-                    job.gpu_count,
+                    rules::job_gpus(job, &data.nodes),
                     terminal_safe(&job.node),
                     terminal_safe(&job.jobname)
                 );
@@ -1888,29 +2049,85 @@ pub fn run(args: Args) -> Result<i32> {
             count,
             partition,
             interval,
+            model,
+            cpus,
+            ram,
+            vram,
+            timeout,
+            nodes,
+            stable,
+            same_node,
+            qos,
+            exclude,
+            notify,
         }) => {
             let stopped = Arc::new(AtomicBool::new(false));
             signal_hook::flag::register(signal_hook::consts::SIGINT, stopped.clone())?;
+            let start = Instant::now();
+            let expired = || timeout.is_some_and(|n| start.elapsed().as_secs() >= n as u64);
+            let mut seen = 0;
+            let mut stamp = String::new();
+            let single = same_node || nodes > 1 || !qos.is_empty();
+            let demand = crate::placement::Demand {
+                gpus: if single { u32::try_from(count)? } else { 1 },
+                cpus,
+                ram,
+                vram,
+                partition: &partition,
+                model: &model,
+                qos: &qos,
+                exclude: &exclude,
+            };
             loop {
-                let data = snapshot()?;
-                let free = data
-                    .nodes
+                let data = checked(snapshot()?)?;
+                let plan = crate::placement::plan(&data, demand, nodes);
+                let free = plan
+                    .results
                     .iter()
-                    .filter(|n| {
-                        partition.is_empty() || n.partition.split(',').any(|p| p == partition)
-                    })
-                    .flat_map(|n| rules::classes(n, runtime::now()))
-                    .filter(|c| *c == rules::Class::Free)
-                    .count();
-                if free >= count {
-                    println!("{free} free GPUs");
+                    .filter(|r| r.eligible)
+                    .map(|r| r.free_gpus)
+                    .sum::<usize>();
+                let ready = if single {
+                    plan.chosen.len() == nodes
+                } else {
+                    free >= count
+                };
+                if !ready {
+                    seen = 0;
+                } else if seen == 0 || stamp != data.ts {
+                    seen += 1;
+                    stamp = data.ts;
+                }
+                if stopped.load(Ordering::Relaxed) {
+                    return Ok(130);
+                }
+                if expired() {
+                    return Ok(124);
+                }
+                if seen >= stable {
+                    let mut text = format!("{free} free GPUs");
+                    if single {
+                        text.push_str(&format!(
+                            " on matching nodes, candidate {}",
+                            terminal_safe(&plan.chosen.join(","))
+                        ));
+                    }
+                    println!("{text}");
+                    match notify.as_deref() {
+                        Some("bell") => eprint!("\x07"),
+                        Some("slack") => crate::notify::available_once(&text)?,
+                        _ => (),
+                    }
                     return Ok(0);
                 }
-                eprintln!("{free}/{count} GPUs free; waiting for node publications");
-                let start = Instant::now();
-                while start.elapsed() < Duration::from_secs(interval as u64) {
+                eprintln!("{free} matching GPUs, {seen}/{stable} ready observations");
+                let poll = Instant::now();
+                while poll.elapsed() < Duration::from_secs(interval as u64) {
                     if stopped.load(Ordering::Relaxed) {
-                        return Ok(0);
+                        return Ok(130);
+                    }
+                    if expired() {
+                        return Ok(124);
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }

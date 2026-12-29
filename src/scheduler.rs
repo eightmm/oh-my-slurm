@@ -398,6 +398,7 @@ pub struct LogSpec {
 
 #[derive(Clone, Default)]
 pub struct JobRecords {
+    pub aliases: BTreeMap<String, String>,
     pub alloc: BTreeMap<String, BTreeMap<String, String>>,
     pub shared_alloc: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     pub node_gpus: BTreeMap<(String, String), u32>,
@@ -1193,7 +1194,7 @@ impl Runner for SystemRunner {
 
 pub const QUEUE_FORMAT: &str = "%T|%i|%u|%U|%P|%M|%N|%b|%l|%C|%m|%r|%Q|%S|%V";
 
-fn json_unavailable(error: &str) -> bool {
+pub(crate) fn json_unavailable(error: &str) -> bool {
     let text = error.to_lowercase();
     ((text.contains("unrecognized option") || text.contains("unknown option"))
         && text.contains("json"))
@@ -1334,6 +1335,34 @@ impl Scheduler {
                 Err(error) => backend_error = error.to_string(),
             }
         }
+        // scontrol claims use raw IDs, while squeue and the UI use array/heterogeneous aliases.
+        let aliases: BTreeMap<_, _> = queue
+            .jobs
+            .iter()
+            .filter_map(|j| {
+                let raw = detail_field(sample.records.details.get(&j.jobid)?, "JobId");
+                (raw != j.jobid && !raw.is_empty() && !queue.anchors.contains_key(&raw))
+                    .then(|| (raw, j.jobid.clone()))
+            })
+            .collect();
+        for id in sample
+            .records
+            .alloc
+            .values_mut()
+            .flat_map(|m| m.values_mut())
+            .chain(
+                sample
+                    .records
+                    .shared_alloc
+                    .values_mut()
+                    .flat_map(|m| m.values_mut().flatten()),
+            )
+        {
+            if let Some(alias) = aliases.get(id) {
+                id.clone_from(alias);
+            }
+        }
+        sample.records.aliases = aliases;
         sample.jobs = queue.jobs;
         sample.pending = queue.pending;
         for job in &mut sample.jobs {
@@ -1422,6 +1451,9 @@ impl Scheduler {
         }
         for node in &mut sample.nodes {
             let facts = self.mem.get(&node.name).cloned().unwrap_or_default();
+            if stamp - self.mem_at > 30.0 {
+                continue;
+            }
             node.mem_alloc = facts.mem;
             node.cpus_usable = facts.cpus_usable;
             node.mem_reserved = facts.mem_reserved;

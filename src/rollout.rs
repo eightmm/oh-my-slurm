@@ -294,6 +294,12 @@ pub(crate) fn run(prefix: &Path, user: &str, published: bool) -> Result<()> {
             _ => bootstrap.push(node.clone()),
         }
     }
+    if verified > 0 {
+        println!(
+            "Left unchanged: {verified} nodes already report {}; another build of the same version is not sent",
+            crate::VERSION
+        );
+    }
     let mut failures = Vec::new();
     if !bootstrap.is_empty() {
         let bundle = Bundle::new(prefix)?;

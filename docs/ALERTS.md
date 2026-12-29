@@ -63,6 +63,7 @@ by other users. Keep mode 0600 for credentials.
 | `job_fail_users` | `[]` | FAILED / OOM / TIMEOUT / NODE_FAIL alerts for these users; `["*"]` = everyone (needs sacct) |
 | `pending_alert_hours` | `0` | Job stuck `PENDING` on the scheduler ≥ N hours (`0` = off; user holds / dependencies never alert) |
 | `dm_users` | `{}` | `{"login": "U012AB..."}` Slack member ids — alerts about a user's own jobs are also DMed to them |
+| `free_alerts` | `[]` | [Per-node resource and duration conditions](ANALYSIS.md#slack) |
 | `free_gpus_min` | `0` | Notify when free-GPU count reaches N (`0` = off) |
 | `mem_fair_factor` | `0` | RAM-hog alerts: a job's **requested** RAM exceeds factor × its node-local GPU fair share (node RAM × node job GPUs ÷ node GPUs). `1.0` = strict, `0` = off. Allocation-based — catches greedy `--mem` before the memory is even touched; silent on clusters where jobs don't request memory |
 | `disk_alert_pct` | `85` | A local or network filesystem mounted on the controller has used ≥ N % of its space or file slots; a separate alert follows at 95 % (`0` = off) |

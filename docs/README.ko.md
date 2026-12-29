@@ -73,11 +73,24 @@ sgpu users              # 사용자별 자원
 sgpu host               # 컨트롤러 자원
 sgpu usage 7 --daily    # GPU/CPU/RAM 사용량
 sgpu fit 1 --nodes 2    # 다중 노드 적합성 (--cpu-only: CPU 전용)
+sgpu free --partition gpu              # 파티션 가용량과 한 노드의 최대 GPU 수
+sgpu wait-free 2 --same-node --timeout 600
+sgpu check train.sh                    # 실행·제출 없이 SBATCH 검사
+sgpu stats 12345                       # 수집한 본인 작업 통계
+sgpu diagnose 12345                    # 실패 근거와 확인 방법
+sgpu recommend 12345                   # 측정한 사용량으로 다음 작업 크기 추정
+sgpu compare 12345 12346               # 두 작업 비교
+sgpu trends 30 --json                  # 시간대·모델·파티션별 통계
+sgpu energy 7                          # GPU 전력량 추정
+sgpu health                            # 현재 장치 상태
+sgpu events 7                          # 최근 상태 변화
 sgpu logs 12345 -e -f   # stderr 따라가기 (종료 작업 WorkDir 폴백 지원)
 sgpu doctor             # 수집·PID·공유 디렉터리 상태 진단
 sgpu welcome            # 게시된 데이터로 전체 접속 화면
 sgpu guide              # 파티션, 제한, 제출 예시와 서버 규칙
 ```
+
+[분석 명령, 저장 범위, 알림 설정](ANALYSIS.md)에서 집계 방식과 제한을 확인할 수 있습니다.
 
 | 조작 | 동작 |
 |---|---|
@@ -85,6 +98,9 @@ sgpu guide              # 파티션, 제한, 제출 예시와 서버 규칙
 | `↕` 클릭 · `s` / `S` | 헤더 정렬 (모든 정렬 가능 탭·History) · 역순 |
 | `u` / `p` / `m` | 사용자 / 파티션 / 강조한 계정 필터 |
 | `U` / `P` | 사용자 / 파티션 검색 선택 (`Ctrl+U`·`[×]` 입력 지우기) |
+| `M` / `H` / `L` / `B` | 내 대시보드 / 상단 숨김 / 촘촘한 행 / 갱신 일시정지 |
+| `C` | 열 설정 · ↑↓ 선택 · Space 표시 · ←→ 순서 · 0 자동 복원 · Enter 닫기 |
+| `f` / `w` / `e` | 필터 적용 가용량 / 낭비 근거 / 현재 표를 `exports/`에 JSON 저장 |
 | `E` / `F` | 선택한 대기 작업 설명 / 내 24시간 실패 요약 |
 | `v` (Jobs / Usage) · `D` | Jobs: 전체 / 실행 / 대기 · Usage: 사용자별 / 일별 · 기간 7/14/30일 |
 | `h` (History 팝업) | 필터(`/`) · `s`/`S`/`↕` 클릭 정렬 · `0` 초기화 · 더블클릭/Enter 상세 |

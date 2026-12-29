@@ -1,6 +1,6 @@
 use crate::{
     cli,
-    model::{Node, PendingJob, Snapshot, number},
+    model::{Node, PendingJob, Snapshot},
     rules, runtime,
 };
 use serde::Serialize;
@@ -25,6 +25,10 @@ pub struct Report {
     pub wait_seconds: Option<u64>,
     pub snapshot: String,
     pub nodes: Vec<NodeObservation>,
+    pub eligible_wait_seconds: Option<u64>,
+    pub estimated_nodes: u32,
+    pub candidates: Vec<String>,
+    pub blockers: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 fn meaning(reason: &str) -> &'static str {
@@ -57,17 +61,8 @@ fn meaning(reason: &str) -> &'static str {
     }
 }
 
-fn headroom_num(total: &str, allocated: &str, scale: f64) -> Option<f64> {
-    number(total)
-        .zip(number(allocated))
-        .filter(|(total, used)| *total >= 0.0 && *used >= 0.0)
-        .map(|(total, used)| (total - used).max(0.0) / scale)
-}
-
-fn headroom(total: &str, allocated: &str, scale: f64) -> String {
-    headroom_num(total, allocated, scale)
-        .map(|v| format!("{v:.1}"))
-        .unwrap_or_else(|| "?".into())
+fn display(n: Option<f64>) -> String {
+    n.map(|n| format!("{n:.1}")).unwrap_or_else(|| "?".into())
 }
 
 fn partitions_match(node: &Node, requested: &str) -> bool {
@@ -91,12 +86,7 @@ pub fn report(data: &Snapshot, job: &PendingJob) -> Report {
         .map(|node| {
             let fresh = data.errors.is_empty() && rules::schedulable(node);
             let free_gpus = if fresh && node.has_gpu {
-                Some(
-                    rules::classes(node, now)
-                        .iter()
-                        .filter(|class| **class == rules::Class::Free)
-                        .count(),
-                )
+                Some(crate::placement::available(node, data, &job.partition))
             } else {
                 None
             };
@@ -107,15 +97,44 @@ pub fn report(data: &Snapshot, job: &PendingJob) -> Report {
                 has_gpu: node.has_gpu,
                 free_gpus,
                 free_cpus: fresh
-                    .then(|| headroom_num(&node.cpus, &node.cpu_alloc, 1.0))
+                    .then(|| rules::spare_cpus(node).map(f64::from))
                     .flatten(),
                 free_ram_gib: fresh
-                    .then(|| headroom_num(&node.scheduler_mem_total, &node.mem_alloc, 1024.0))
+                    .then(|| rules::spare_ram(node).map(|v| v as f64 / 1024.))
                     .flatten(),
             }
         })
         .collect();
+    let count = crate::scheduler::detail_field(&job.detail, "NumNodes")
+        .split('-')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let cpus = job.cpu_count.div_ceil(count);
+    let plan = crate::placement::plan(
+        data,
+        crate::placement::Demand {
+            gpus: job.gpu_count,
+            cpus,
+            ram: crate::scheduler::mem_mib(&job.mem, cpus).unwrap_or_default() / 1024.,
+            partition: &job.partition,
+            qos: &job.qos,
+            ..Default::default()
+        },
+        count as usize,
+    );
     Report {
+        eligible_wait_seconds: rules::parse_timestamp(&job.eligible_time)
+            .map(|ts| (now - ts).max(0.) as u64),
+        estimated_nodes: count,
+        candidates: plan.chosen,
+        blockers: plan
+            .results
+            .into_iter()
+            .filter(|r| !r.eligible)
+            .map(|r| (r.node, r.reasons))
+            .collect(),
         version: 1,
         job: job.clone(),
         reason_full: rules::pending_reason(job),
@@ -158,40 +177,23 @@ pub fn pending(data: &Snapshot, job: &PendingJob) -> String {
         "CPU spare",
         "RAM spare GiB"
     );
-    let mut nodes: Vec<_> = data
-        .nodes
-        .iter()
-        .filter(|node| partitions_match(node, &job.partition))
-        .collect();
-    nodes.sort_by(|a, b| a.name.cmp(&b.name));
+    let assessment = report(data, job);
+    let nodes = assessment.nodes;
     for node in nodes.iter().take(12) {
-        let fresh = data.errors.is_empty() && rules::schedulable(node);
-        let free = if !fresh {
-            "?".into()
-        } else if !node.has_gpu {
+        let free = if !node.has_gpu && node.fresh {
             "—".into()
         } else {
-            rules::classes(node, now)
-                .iter()
-                .filter(|class| **class == rules::Class::Free)
-                .count()
-                .to_string()
+            node.free_gpus
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
         };
         out.push_str(&format!(
             "{:<18} {:>9} {:>10} {:>13}{}\n",
-            cli::terminal_safe(&node.name),
+            cli::terminal_safe(&node.node),
             free,
-            if fresh {
-                headroom(&node.cpus, &node.cpu_alloc, 1.0)
-            } else {
-                "?".into()
-            },
-            if fresh {
-                headroom(&node.scheduler_mem_total, &node.mem_alloc, 1024.0)
-            } else {
-                "?".into()
-            },
-            if fresh {
+            display(node.free_cpus),
+            display(node.free_ram_gib),
+            if node.fresh {
                 ""
             } else {
                 "  unavailable / stale / unschedulable"
@@ -204,7 +206,32 @@ pub fn pending(data: &Snapshot, job: &PendingJob) -> String {
     if nodes.len() > 12 {
         out.push_str(&format!("… {} more nodes omitted\n", nodes.len() - 12));
     }
-    out.push_str("\nLimits\nOnly the scheduler-reported reason is a fact; multiple conditions may block a job.\nNode observations do not evaluate node counts, per-task placement, GRES types, constraints, reservations or QOS/association policy.\nStart estimates and spare resources do not guarantee admission. No cluster settings are changed.\n");
+    out.push_str(&format!(
+        "\nEstimated placement ({} nodes, evenly divided CPUs) · eligible wait {}\n",
+        assessment.estimated_nodes,
+        assessment
+            .eligible_wait_seconds
+            .map(rules::span)
+            .unwrap_or_else(|| "?".into())
+    ));
+    if assessment.candidates.is_empty() {
+        out.push_str(
+            "No matching group observed. Check the requested partition and per-node minimums.\n",
+        );
+    } else {
+        out.push_str(&format!(
+            "Candidates: {}\n",
+            cli::terminal_safe(&assessment.candidates.join(","))
+        ));
+    }
+    for (name, why) in assessment.blockers.iter().take(8) {
+        out.push_str(&format!(
+            "{}: {}\n",
+            cli::terminal_safe(name),
+            why.join(", ")
+        ));
+    }
+    out.push_str("\nLimits\nOnly the scheduler-reported reason is a fact; multiple conditions may block a job.\nEstimates omit task layout, GRES types, constraints, reservations and unpublished policy.\nStart estimates and spare resources do not guarantee admission. No cluster settings are changed.\n");
     out
 }
 

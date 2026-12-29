@@ -46,7 +46,7 @@ pub fn parse(raw: &str, now: f64) -> Vec<Record> {
             wait,
             elapsed,
             state: p[8].split_whitespace().next().unwrap_or("").into(),
-            start: start.or(submit).unwrap_or(0.0),
+            start: start.unwrap_or(0.0),
             end: p[7].into(),
             exit: p.get(9).unwrap_or(&"").to_string(),
             workdir: p.get(11).unwrap_or(&"").to_string(),
@@ -73,10 +73,19 @@ pub fn query(start: &str, end: &str, user: &str) -> Result<Vec<Record>> {
     if !end.is_empty() {
         args.extend(["-E", end]);
     }
-    Ok(parse(
+    let now = runtime::now();
+    let mut rows = parse(
         &process::run(Program::Sacct, &args, Duration::from_secs(30))?,
-        runtime::now(),
-    ))
+        now,
+    );
+    let from = rules::parse_timestamp(start).unwrap_or(0.);
+    let until = rules::parse_timestamp(end).unwrap_or(now).min(now);
+    for row in &mut rows {
+        if row.start > 0. {
+            row.elapsed = ((row.start + row.elapsed).min(until) - row.start.max(from)).max(0.);
+        }
+    }
+    Ok(rows)
 }
 
 pub fn details(jobid: &str) -> Result<String> {

@@ -1,3 +1,4 @@
+mod panels;
 use crate::{
     Result, cli, history,
     job_view::{self, Entry},
@@ -1258,6 +1259,12 @@ pub struct App {
     pub data: Snapshot,
     pub usage: Option<serde_json::Value>,
     pub tab: usize,
+    layouts: BTreeMap<String, Vec<usize>>,
+    displayed: Vec<usize>,
+    editing_column: Option<usize>,
+    hide_dashboard: bool,
+    dense: bool,
+    paused: bool,
     pub collapsed: BTreeSet<String>,
     pub compact: bool,
     narrow: bool,
@@ -1345,6 +1352,12 @@ impl App {
             data: Snapshot::default(),
             usage: None,
             tab: 0,
+            layouts: BTreeMap::new(),
+            displayed: vec![],
+            editing_column: None,
+            hide_dashboard: false,
+            dense: false,
+            paused: false,
             collapsed: BTreeSet::new(),
             compact: false,
             narrow: false,
@@ -1401,6 +1414,9 @@ impl App {
             job_sort: self.job_sort,
             job_reverse: self.job_reverse,
             job_filter: self.job_filter,
+            layouts: self.layouts.clone(),
+            hide_dashboard: self.hide_dashboard,
+            dense: self.dense,
             ..Default::default()
         }
     }
@@ -1411,6 +1427,9 @@ impl App {
         self.job_sort = preferences.job_sort;
         self.job_reverse = preferences.job_reverse;
         self.job_filter = preferences.job_filter;
+        self.layouts = preferences.layouts.clone();
+        self.hide_dashboard = preferences.hide_dashboard;
+        self.dense = preferences.dense;
         self.rebuild();
     }
     pub fn apply(&mut self, data: Snapshot) {
@@ -1593,7 +1612,10 @@ impl App {
                 || gpu.users.iter().any(|u| u == self.user_filter()))
     }
     fn gpu_visible_on(&self, node: &Node, gpu: &Gpu, class: Class) -> bool {
-        if !self.gpu_visible(gpu, class) {
+        if !self.gpu_visible(gpu, class)
+            || (self.free_only
+                && crate::placement::capacity(node, &self.data, &self.partition) == 0)
+        {
             return false;
         }
         if self.search.is_empty() || self.tab != 0 {
@@ -1921,7 +1943,9 @@ impl App {
                     .filter(|n| n.has_gpu && self.node_visible(n))
                     .map(|node| {
                         let classes = rules::classes_with_ignored(node, now, &ignored);
-                        let free = classes.iter().filter(|c| **c == Class::Free).count();
+                        let free = classes.iter().filter(|c| **c == Class::Free).count().min(
+                            crate::placement::capacity(node, &self.data, &self.partition),
+                        );
                         let peak = node
                             .gpus
                             .iter()
@@ -1946,7 +1970,7 @@ impl App {
                 if self.reverse {
                     nodes.reverse();
                 }
-                for (node, classes, _, _, _) in nodes {
+                for (node, classes, _, _, capacity) in nodes {
                     if !node
                         .gpus
                         .iter()
@@ -1960,7 +1984,8 @@ impl App {
                         .iter()
                         .zip(&classes)
                         .filter(|(g, c)| **c == Class::Free && self.gpu_visible_on(node, g, **c))
-                        .count();
+                        .count()
+                        .min(capacity);
                     let state = if node.stale { "STALE" } else { &node.state };
                     let model = node
                         .gpus
@@ -2786,7 +2811,11 @@ impl App {
                         if node.stale {
                             entry.stale += 1;
                         }
-                        entry.gpus_free += free_g;
+                        entry.gpus_free += free_g.min(crate::placement::capacity(
+                            node,
+                            &self.data,
+                            if p == "(none)" { "" } else { p },
+                        ));
                         entry.gpus_total += total_g;
                         entry.cpu_alloc += cpu_a;
                         entry.cpu_total += cpu_t;
@@ -3184,7 +3213,9 @@ impl App {
             if gpus.len() > room {
                 spans.push(Span::styled("…", Style::default().fg(MUTED)));
             }
-            let free = gpus.iter().filter(|(_, c)| *c == Class::Free).count();
+            let free = gpus.iter().filter(|(_, c)| *c == Class::Free).count().min(
+                crate::placement::capacity(node, &self.data, &self.partition),
+            );
             spans.push(Span::styled(
                 format!(" {free}/{} free", gpus.len()),
                 Style::default().fg(if node.stale { YELLOW } else { MUTED }),
@@ -3219,16 +3250,19 @@ impl App {
             Block::default().style(Style::default().fg(TEXT).bg(BACKGROUND)),
             frame.area(),
         );
-        let dashboard_height =
-            if frame.area().height >= 20 && frame.area().width >= 70 && self.tab != 6 {
-                if frame.area().height >= 30 && matches!(self.tab, 0 | 1) {
-                    10
-                } else {
-                    6
-                }
+        let dashboard_height = if !self.hide_dashboard
+            && frame.area().height >= 20
+            && frame.area().width >= 70
+            && self.tab != 6
+        {
+            if frame.area().height >= 30 && matches!(self.tab, 0 | 1) {
+                10
             } else {
-                0
-            };
+                6
+            }
+        } else {
+            0
+        };
         let summary_height = if self.tab == 6 {
             3
         } else if self.trend {
@@ -3236,7 +3270,7 @@ impl App {
         } else {
             4
         };
-        let spaced_rows = frame.area().height >= 20;
+        let spaced_rows = !self.dense && frame.area().height >= 20;
         let areas = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(dashboard_height),
@@ -3288,12 +3322,18 @@ impl App {
         let mut free = 0;
         let mut total = 0;
         for (node, view) in self.data.nodes.iter().zip(&views) {
+            let mut visible_free = 0;
             for (gpu, class) in node.gpus.iter().zip(view.classes.iter().copied()) {
                 if view.visible && self.gpu_visible_on(node, gpu, class) {
                     total += 1;
-                    free += usize::from(class == Class::Free);
+                    visible_free += usize::from(class == Class::Free);
                 }
             }
+            free += visible_free.min(crate::placement::capacity(
+                node,
+                &self.data,
+                &self.partition,
+            ));
         }
         let fresh = self.data.nodes.iter().filter(|n| !n.stale).count();
         let attention = &self.attention.as_ref().unwrap().rows;
@@ -3642,7 +3682,8 @@ impl App {
             3 if frame.area().width < 140 => vec![0, 1, 2, 12, 3, 4, 5, 9, 10, 11],
             3 => vec![0, 1, 2, 12, 3, 4, 5, 6, 7, 8, 9, 10, 11],
             4 if self.narrow => vec![0, 1, 2, 3, 4, 5, 7],
-            5 if frame.area().width < 110 => vec![0, 3, 4, 5, 6, 7],
+            5 if frame.area().width < 90 => vec![0, 1, 2, 3, 4, 5, 10],
+            5 if frame.area().width < 110 => vec![0, 1, 2, 3, 4, 5, 6, 10],
             5 if frame.area().width < 150 => vec![0, 1, 2, 3, 4, 5, 6, 7, 10],
             7 if frame.area().width < 95 => vec![0, 1, 3, 4, 5, 7],
             0 if self.details => {
@@ -3653,6 +3694,13 @@ impl App {
             }
             _ => (0..self.headers.len()).collect(),
         };
+        let visible_columns = self
+            .layouts
+            .get(&self.column_key())
+            .filter(|v| v.iter().all(|i| *i < self.headers.len()))
+            .cloned()
+            .unwrap_or(visible_columns);
+        self.displayed.clone_from(&visible_columns);
         let widths: Vec<_> = visible_columns
             .iter()
             .map(|i| match self.tab {
@@ -3724,7 +3772,9 @@ impl App {
                     _ => Constraint::Min(12),
                 },
                 5 if self.narrow => match i {
-                    0 => Constraint::Length(12),
+                    0 => Constraint::Length(11),
+                    1 => Constraint::Length(7),
+                    2 => Constraint::Length(4),
                     3 => Constraint::Length(9),
                     4 => Constraint::Length(8),
                     5 => Constraint::Length(13),
@@ -4009,7 +4059,29 @@ impl App {
         }
         let [status_area, buttons_area] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(areas[4]);
-        let bindings = if self.searching {
+        let bindings = if let Some(i) = self.editing_column {
+            self.hits.clear();
+            let state = self
+                .displayed
+                .iter()
+                .position(|v| *v == i)
+                .map(|p| format!("position {}", p + 1))
+                .unwrap_or_else(|| "hidden".into());
+            let name = self.headers.get(i).map(String::as_str).unwrap_or("?");
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Columns · {} · {state} · ↑↓ choose · ←→ reorder",
+                    name
+                ))
+                .style(Style::default().fg(CYAN)),
+                status_area,
+            );
+            vec![
+                (KeyCode::Char(' '), "Space Show/hide".into()),
+                (KeyCode::Char('0'), "0 Auto".into()),
+                (KeyCode::Enter, "Enter Done".into()),
+            ]
+        } else if self.searching {
             self.hits.reset(Scope::Main {
                 tab: self.tab,
                 searching: true,
@@ -4038,7 +4110,11 @@ impl App {
             frame.render_widget(
                 Paragraph::new(format!(
                     "{} · row {}/{}",
-                    cli::terminal_safe(&self.status),
+                    if self.paused {
+                        "PAUSED · B resume".into()
+                    } else {
+                        cli::terminal_safe(&self.status)
+                    },
                     self.table.selected().map_or(0, |i| i + 1),
                     self.rows.len()
                 ))
@@ -4310,7 +4386,12 @@ impl App {
             ),
             (KeyCode::Char('w'), "w · Wasted GPU evidence".into()),
             (KeyCode::Char('f'), "f · Free capacity".into()),
-            (KeyCode::Char('e'), "e · Export JSON".into()),
+            (KeyCode::Char('M'), "M · My dashboard".into()),
+            (KeyCode::Char('C'), "C · Choose columns".into()),
+            (KeyCode::Char('H'), "H · Toggle dashboard".into()),
+            (KeyCode::Char('L'), "L · Toggle dense rows".into()),
+            (KeyCode::Char('B'), "B · Pause/resume snapshots".into()),
+            (KeyCode::Char('e'), "e · Export filtered table".into()),
             (KeyCode::Char('?'), "? · Help".into()),
             (KeyCode::Char('q'), "q · Quit".into()),
         ]);
@@ -4574,6 +4655,10 @@ impl App {
         self.hits.clear();
         self.last_click = None;
         let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+        if self.editing_column.is_some() {
+            self.edit_column(key);
+            return false;
+        }
         if self.searching && self.popup.is_none() {
             match key {
                 KeyCode::Esc => {
@@ -4860,6 +4945,11 @@ impl App {
         }
         match key {
             KeyCode::Char('q') => return true,
+            KeyCode::Char('M') => self.open(Popup::text("My dashboard", self.personal_summary())),
+            KeyCode::Char('C') if !self.headers.is_empty() => self.editing_column = Some(0),
+            KeyCode::Char('H') => self.hide_dashboard = !self.hide_dashboard,
+            KeyCode::Char('L') => self.dense = !self.dense,
+            KeyCode::Char('B') => self.paused = !self.paused,
             KeyCode::Char('U') => self.open_picker(PickerKind::User),
             KeyCode::Char('P') => self.open_picker(PickerKind::Partition),
             KeyCode::Char('E') => {
@@ -5263,7 +5353,7 @@ impl App {
                             if in_part(&job.partition) && (uf.is_empty() || job.user == uf) {
                                 let e = user_runs.entry(job.user.as_str()).or_default();
                                 e.0 += 1;
-                                e.1 += u64::from(job.gpu_count);
+                                e.1 += rules::job_gpus(job,&self.data.nodes) as u64;
                                 e.2 += u64::from(job.cpu_count);
                             }
                         }
@@ -5350,8 +5440,12 @@ impl App {
                     runtime::env_seconds("SLURM_GPU_TUI_WASTE_MIN_SEC", 600.0, 0.0) as u64,
                 );
                 self.open(Popup::text(
-                    "Wasted GPUs",
-                    rows.iter()
+                    "Wasted GPUs · filtered",
+                    rows.iter().filter(|row| {
+                        self.data.nodes.iter().find(|n| n.name == row.node && self.node_visible(n))
+                            .is_some_and(|n| n.gpus.iter().zip(rules::classes(n, runtime::now()))
+                                .any(|(g, class)| g.index == row.gpu && self.gpu_visible_on(n, g, class)))
+                    })
                         .map(|r| {
                             format!(
                                 "{} GPU{} {:<8} {:>8} {} #{}",
@@ -5369,23 +5463,24 @@ impl App {
             }
             KeyCode::Char('f') => {
                 let mut groups = BTreeMap::<String, (usize, usize, BTreeSet<String>)>::new();
-                for node in &self.data.nodes {
+                for node in self.data.nodes.iter().filter(|n|self.node_visible(n)) {
                     let mut local = BTreeMap::<String, usize>::new();
+                    let cap=crate::placement::available(node,&self.data,&self.partition);
                     for (gpu, class) in node.gpus.iter().zip(rules::classes(node, runtime::now())) {
-                        if class == Class::Free {
+                        if class == Class::Free && cap>0 && self.gpu_visible_on(node,gpu,class) {
                             let key = format!("{} ({} MiB)", gpu.name, gpu.mem_total);
                             *local.entry(key).or_default() += 1;
                         }
                     }
                     for (key, count) in local {
                         let entry = groups.entry(key).or_default();
-                        entry.0 += count;
-                        entry.1 = entry.1.max(count);
+                        entry.0 += count.min(cap);
+                        entry.1 = entry.1.max(count.min(cap));
                         entry.2.insert(node.name.clone());
                     }
                 }
                 self.open(Popup::text(
-                    "Free capacity · current observation, not a reservation",
+                    "Free capacity · filtered · per model, shared CPU/RAM",
                     groups
                         .iter()
                         .map(|(key, (total, largest, nodes))| {
@@ -5400,21 +5495,7 @@ impl App {
                 ));
             }
             KeyCode::Char('e') => {
-                let directory = PathBuf::from("exports");
-                let result = (|| -> Result<PathBuf> {
-                    runtime::secure_dir(&directory, 0o755)?;
-                    let path = directory.join(format!(
-                        "sgpu-{}.json",
-                        chrono::Local::now().format("%Y%m%d-%H%M%S")
-                    ));
-                    runtime::atomic_write(
-                        &path,
-                        &serde_json::to_vec_pretty(&self.data)?,
-                        0o644,
-                        false,
-                    )?;
-                    Ok(path)
-                })();
+                let result=self.export_table(std::path::Path::new("exports"));
                 self.status = match result {
                     Ok(path) => format!("Exported {}", path.display()),
                     Err(error) => format!("Export failed: {error}"),
@@ -6108,6 +6189,9 @@ pub fn run(highlight_user: Option<String>) -> Result<i32> {
         loop {
             while let Ok(answer) = worker.receiver.try_recv() {
                 match answer {
+                    Answer::Snapshot(_) if app.paused => {
+                        refresh_inflight = false;
+                    }
                     Answer::Snapshot(result) => {
                         refresh_inflight = false;
                         match *result {
@@ -6157,7 +6241,7 @@ pub fn run(highlight_user: Option<String>) -> Result<i32> {
                 }
                 dirty = true;
             }
-            if Instant::now() >= next && !refresh_inflight {
+            if !app.paused && Instant::now() >= next && !refresh_inflight {
                 refresh_inflight = worker.send(Task::Refresh);
                 next = Instant::now()
                     + Duration::from_secs_f64(runtime::env_seconds(
@@ -6269,7 +6353,9 @@ const HELP: &str = concat!(
     "0 resets the related scope; Esc still returns.\n",
     "Tab, sort and Jobs state are saved on exit in ~/.sgpu/ui/preferences.json.\n",
     "Related views, user/partition/search filters, logs and job data are not saved.\n",
-    "w wasted GPUs · f free capacity · e export JSON · ? help · q quit\n",
+    "M personal dashboard · H dashboard on/off · L dense rows · B pause/resume snapshots\n",
+    "C columns: ↑↓ choose · Space show/hide · ←→ move · 0 automatic · Enter close\n",
+    "w wasted GPUs · f filtered free capacity · e export filtered table JSON · ? help · q quit\n",
     "h my job history · / filter · s/S or ↕ headers sort · 0 reset · 2×click/Enter opens detail\n",
     "n watch job · x cancel my own job (confirmation required)\n\n",
     "◆ + teal background: highlighted account. Cursor selection is separate.\n",
@@ -7999,6 +8085,39 @@ mod tests {
         app.key(KeyCode::Char('i'), &worker);
         assert!(app.rows.is_empty());
         assert_eq!(ime(KeyCode::Char('ㅂ')), KeyCode::Char('q'));
+    }
+    #[test]
+    fn personal_layout_and_private_export_follow_visible_table() {
+        use std::os::unix::fs::MetadataExt;
+        let mut app = App::for_user("alice".into());
+        app.tab = 5;
+        app.apply(jobs_snapshot());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(app.displayed.contains(&1) && app.displayed.contains(&2));
+        let worker = Worker::new();
+        for key in [
+            KeyCode::Char('C'),
+            KeyCode::Down,
+            KeyCode::Char(' '),
+            KeyCode::Enter,
+            KeyCode::Char('m'),
+        ] {
+            app.key(key, &worker);
+        }
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(!app.displayed.contains(&1));
+        let dir = tempfile::tempdir().unwrap();
+        runtime::secure_dir(dir.path(), 0o755).unwrap();
+        let old = std::fs::metadata(dir.path()).unwrap().mode();
+        let path = app.export_table(dir.path()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(dir.path()).unwrap().mode(), old);
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("alice") && !text.contains("bob"));
+        app.set_highlight_user("bob".into());
+        app.key(KeyCode::Char('M'), &worker);
+        assert!(app.popup.unwrap().panes[0].body.starts_with("alice"));
     }
     #[test]
     fn gpu_filters_apply_to_cards_and_summary_even_when_collapsed() {
