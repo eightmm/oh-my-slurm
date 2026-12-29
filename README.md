@@ -10,31 +10,74 @@ GPU · CPU · RAM · Jobs · People · Alerts
 [![Rust](https://img.shields.io/badge/Rust-1.93%2B-CE422B?logo=rust)](https://github.com/eightmm/oh-my-slurm/blob/main/Cargo.toml)
 [![Linux](https://img.shields.io/badge/Linux-2D6A4F?logo=linux&logoColor=white)](#build-and-install)
 
-[Screenshots](#screenshots) · [Install](#build-and-install) · [Usage](#usage) · [Guides](#guides) · [한국어](docs/README.ko.md)
+[Features](#what-you-can-do) · [Install](#build-and-install) · [Commands](docs/USAGE.md) · [Guides](#guides) · [한국어](docs/README.ko.md)
 
 </div>
 
-An independent community toolkit, formerly `slurm-gpu-tui`. The dashboard command
-remains `sgpu`; existing `chk*` commands, settings and installation paths stay compatible.
+One command, `sgpu`, shows who is using which GPU, what is free, why a job is waiting and
+how past jobs used their resources. It reads data the nodes publish to a shared directory,
+so opening the dashboard does not contact them.
 
-| See the cluster | Inspect work | Keep it running |
-|---|---|---|
-| Live resource meters, node maps and capacity | Priority sorting, user views, logs and own-job cancellation | GPU waste, usage history, Slack alerts and Prometheus metrics |
+## What you can do
+
+| I want to | Use |
+|---|---|
+| See the whole cluster live | `sgpu` |
+| See who is using what | `sgpu alloc` · `sgpu users` |
+| Find a free GPU | `sgpu free` · `sgpu fit 2 --model h100` |
+| Wait until GPUs are free | `sgpu wait-free 2 --same-node --notify bell` |
+| Check a script before submitting | `sgpu check train.sh` |
+| Know why my job is waiting | `sgpu explain 12345` · `sgpu queue --mine` |
+| Read my job's output | `sgpu logs 12345 -f` |
+| Know why my job failed | `sgpu failures` · `sgpu diagnose 12345` |
+| Size the next run | `sgpu stats 12345` · `sgpu recommend 12345` |
+| Review usage and energy | `sgpu usage 7` · `sgpu trends 30` · `sgpu energy 7` |
+| Learn this cluster's limits | `sgpu guide` · `sgpu limits` |
+| Get alerts and metrics | [Slack](docs/ALERTS.md) · [Prometheus](docs/METRICS.md) |
+
+`fit` prints a command you can adapt:
+
+```console
+$ sgpu fit 4 --model h100 --cpus 32 --ram 200
+...
+sbatch -p gpu --gres=gpu:h100:4 -w gpu03 --cpus-per-task=32 --mem=204800M your_job.sh
+```
+
+The short names `chkgpu`, `chkthread`, `chkqueue` and `chkfail` still work.
+See [all commands](docs/USAGE.md#commands).
 
 ## Screenshots
 
-![Jobs with clickable sort headers, highlighted accounts and pending reasons](docs/images/tui-jobs.png)
+![GPU view with resource meters, a node map and per-GPU users](docs/images/tui-gpu.png)
 
-*Rendered with synthetic demo data at 120 columns.*
+*Synthetic demo data. All names, hosts and jobs are made up.*
+
+![Jobs view with priority, wait time and pending reasons](docs/images/tui-jobs.png)
 
 <details>
-<summary>More views: GPU · Users · Host · 80-column Jobs</summary>
+<summary>More views: partitions, users, usage, host, login screen, 80 columns</summary>
 
-![GPU dashboard with resource meters and per-node GPU state](docs/images/tui-gpu.png)
+**Partitions**
 
-![Users with attributed job resources and shared-node counters](docs/images/tui-users.png)
+![Partitions](docs/images/tui-partitions.png)
 
-![Controller host resources, storage and interpretation guides](docs/images/tui-host.png)
+**Users**
+
+![Users](docs/images/tui-users.png)
+
+**Usage over 7 days**
+
+![Usage over 7 days](docs/images/tui-usage.png)
+
+**Controller host**
+
+![Controller host](docs/images/tui-host.png)
+
+**Login screen (`sgpu welcome`)**
+
+![Login screen (`sgpu welcome`)](docs/images/cli-welcome.png)
+
+**Jobs in an 80-column terminal**
 
 ![Jobs in an 80-column terminal](docs/images/tui-jobs-narrow.png)
 
@@ -58,98 +101,39 @@ Use `--local-only` to update only the controller without publishing node updates
 A first install also adds the [login screen](docs/LOGIN.md#installed-login-screen);
 upgrades add it only with `--login`, and `--no-login` leaves it out.
 
-## Usage
+## Dashboard keys
 
-```bash
-sgpu                    # Interactive dashboard
-sgpu alloc              # User × node allocation matrix (short: chkgpu)
-sgpu alloc --summary    # Node headroom and pending reasons
-sgpu alloc --cpu        # CPU threads per user and node (short: chkthread)
-chkqueue --mine         # My pending jobs by priority, wait and reason
-chkfail                 # My failures/stops ending in the last 24h
-sgpu explain 12345      # Pending facts, interpretation and node headroom
-sgpu me                 # My jobs and usage
-sgpu users              # Per-user resources
-sgpu host               # Controller resources
-sgpu usage 7 --daily    # GPU/CPU/RAM usage
-sgpu fit 1 --nodes 2    # Multi-node fit (--cpu-only for CPU jobs)
-sgpu free --partition gpu              # Total and largest single-node availability
-sgpu wait-free 2 --same-node --timeout 600
-sgpu check train.sh                    # Inspect SBATCH directives without execution
-sgpu stats 12345                       # Your sampled job
-sgpu diagnose 12345                    # Failure signals and next checks
-sgpu recommend 12345                   # Sizing estimate from an earlier run
-sgpu compare 12345 12346               # Compare sampled jobs
-sgpu trends 30 --json                  # Hour, model and partition summaries
-sgpu energy 7                          # Estimated GPU energy
-sgpu health                            # Current device health
-sgpu events 7                          # State transitions
-sgpu logs 12345 -e -f   # Follow stderr (with finished-job WorkDir fallback)
-sgpu doctor             # Collection, PID, and shared-dir checks
-sgpu welcome            # Full login screen, published data only
-sgpu guide              # Partitions, limits, submit examples and site rules
-```
-
-See [job analysis and cluster history](docs/ANALYSIS.md) for sampling, retention and alerts.
-
-| Control | Action |
+| Key | Action |
 |---|---|
-| `1`–`8` · `Tab` / `←` / `→` | GPU / CPU / Usage / Jobs / Attention / Users / Host / Partitions |
-| Click `↕` · `s` / `S` | Header sorting (all sortable tabs & History) · reverse |
-| `u` / `p` / `m` | User / partition / highlighted-account filters |
-| `U` / `P` | Search & select a user / partition (`Ctrl+U` or `[×]` clears query) |
-| `M` / `H` / `L` / `B` | Personal dashboard / hide dashboard / dense rows / pause refresh |
-| `C` | Choose columns with ↑↓, toggle with Space, move with ←→, reset with 0, close with Enter |
-| `f` / `w` / `e` | Filtered availability / waste / export visible table as JSON under `exports/` |
-| `E` / `F` | Explain pending job / my 24h failure report |
-| `v` (Jobs / Usage) · `D` | Jobs: all / running / pending · Usage: user / daily · window 7d / 14d / 30d |
-| `h` (History popup) | Filter (`/`) · `s` / `S` / click `↕` sort · `0` reset · 2×click / Enter detail |
-| `/` / `Ctrl+U` / `0` | Search (2-bulsik Korean IME) / clear query (`[×]`) / reset filters |
-| 2×click / Enter · `1`–`9` / `Tab` | Open detail · switch Summary / Raw / Script / StdOut / StdErr panes |
-| Right-click / `a` · `x` | Actions menu (`↑↓`/`Tab` + Enter or hotkey, `a` closes) · cancel own job |
-| `J` / Esc | Related Jobs from GPU, CPU, Usage, Users, Attention or Partitions / return |
-| `?` / `q` | Full help (or click `sgpu`) / quit |
+| `1`–`8` | GPU · CPU · Usage · Jobs · Attention · Users · Host · Partitions |
+| `Enter` / `a` | Details / actions for the selected row |
+| `s` · `/` · `0` | Sort · search · reset filters |
+| `m` / `M` | Only my jobs / my dashboard |
+| `E` / `F` | Why a job waits / my recent failures |
+| `f` / `w` | Free capacity / idle GPUs |
+| `?` / `q` | Help / quit |
 
-Use `sgpu --help` for all commands. Structured `--json` output is supported on
-`doctor`, `host`, `users`, `me`, `explain`, `waste`, `usage`, `jobs`, `report`,
-`fit`, `queue`, and `failures`. Highlight an account with
-`sgpu --highlight-user alice`; permissions still follow the executing account. All
-four `chk*` commands share `--color auto|always|never`, respect `NO_COLOR`, and
-omit colors in pipes by default.
-Cyan headings · green own jobs/clear results · yellow waiting/stopped · red failures/full capacity · grey context.
-JSON stays uncolored, including with `--color always`.
-
-The last tab, sort and Jobs state are saved in `~/.sgpu/ui/preferences.json`.
-Searches, account filters, logs and temporary related views stay in the current session.
-
-Tabs, rows, `sgpu` help, dashboard **Resources** (5m trend) and **GPU map** (click jump, 2×click inspect, right-click actions), summary/filter chips, marked `↕` headers, `[×]` clear buttons and footer controls accept mouse clicks.
-Row click selects; double-click or **Detail** opens it, and right-click or `a` opens Actions. Cancel confirmation toggles **Keep** / **Cancel** with `←`/`→`/`Tab`, runs with `Enter`, or acts directly via `y`/`n`/click.
-Short detail windows expand to the screen; use the wheel, `↑↓`, `Space`/`b`, `PgUp`/`PgDn`, `g`/`G`, or paging buttons to scroll, and `f` / **Follow** to toggle live log tailing.
-Inside details/logs, `/` finds literal text; `n` / `N` move between matching lines. Enter applies, `Ctrl+U` / `[×]` clears input, and Esc clears the search first before closing the popup.
-
-`chkgpu` = `sgpu alloc` (`--summary`, `--cpu`); `chkthread` = `sgpu alloc --cpu`.
-`chkqueue` = `sgpu queue` (`--mine`, `--partition`, `--limit`, `--json`).
-`chkfail` = `sgpu failures` (`--hours 24`, `--json`): one owner-only accounting query,
-UTC end-time window; cancellations/preemptions are separate, allocation records exclude job steps.
-Works with Slurm 19.05 and newer without requiring `sacct --array`; grouped array tasks are expanded locally.
-
-`?` means unavailable, `~` partial coverage. Stale data never counts as free capacity.
-GPU Health `CAP` means a power-limit clock adjustment; it is informational on its own.
-Network/load in Users are shared-node values. Priority, headroom and start-time
-estimates do not guarantee scheduler admission. See [metric interpretation](docs/PUSH.md#resource-views).
+Everything also works with the mouse. See [all keys and symbols](docs/USAGE.md#dashboard).
 
 ## Guides
 
 | Guide | Covers |
 |---|---|
+| [Commands and controls](docs/USAGE.md) | Every command, key, symbol and exit code |
+| [Job analysis and cluster history](docs/ANALYSIS.md) | How statistics are collected, kept and read |
 | [Node setup and upgrades](docs/PUSH.md) | Shared directories, services, configuration and troubleshooting |
-| [Login summaries](docs/LOGIN.md) | Short shared/personal views and optional MOTD integration |
+| [Login screen](docs/LOGIN.md) | Full screen, short summaries and MOTD |
+| [Slack alerts](docs/ALERTS.md) | Bot setup, daily threads, owner DMs and free-GPU rules |
+| [Prometheus metrics](docs/METRICS.md) | Textfile output and alert rules |
 | [Mixed-cluster compatibility](docs/COMPATIBILITY.md) | Slurm versions, GPU/driver fallbacks and native binaries |
 | [Performance checks](docs/PERFORMANCE.md) | Replay and large-queue benchmarks |
-| [Slack alerts](docs/ALERTS.md) | Bot setup, daily threads and owner DMs |
-| [Prometheus metrics](docs/METRICS.md) | Textfile output and alert rules |
 
-The installer shares job-log tails and sanitized job details with snapshot readers
-by default. Set `SGPU_SHARE_LOGS=0` / `SGPU_SHARE_JOB_DETAILS=0` to disable; scripts are opt-in.
+## Good to know
+
+- Free capacity and start times are estimates. Slurm decides when a job starts.
+- `?` means unavailable and `~` partial. Stale data never counts as free.
+- The installer shares job-log tails and sanitized job details with snapshot readers by
+  default. Set `SGPU_SHARE_LOGS=0` / `SGPU_SHARE_JOB_DETAILS=0` to disable; scripts are opt-in.
+- Formerly `slurm-gpu-tui`. Existing commands, settings and installation paths still work.
 
 Checks: `bash scripts/check.sh` · [Issues](https://github.com/eightmm/oh-my-slurm/issues) · [Contribute](https://github.com/eightmm/oh-my-slurm/pulls) · [Star](https://github.com/eightmm/oh-my-slurm/stargazers)
