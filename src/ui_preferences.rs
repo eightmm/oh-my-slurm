@@ -15,6 +15,9 @@ pub struct Preferences {
     pub reverse: bool,
     pub job_sort: job_view::Sort,
     pub job_reverse: bool,
+    pub layouts: std::collections::BTreeMap<String, Vec<usize>>,
+    pub hide_dashboard: bool,
+    pub dense: bool,
     pub job_filter: job_view::Filter,
 }
 
@@ -27,6 +30,9 @@ impl Default for Preferences {
             reverse: false,
             job_sort: job_view::Sort::default(),
             job_reverse: false,
+            layouts: Default::default(),
+            hide_dashboard: false,
+            dense: false,
             job_filter: job_view::Filter::default(),
         }
     }
@@ -36,6 +42,14 @@ impl Preferences {
     fn validate(&self) -> Result<()> {
         if self.version != 1 || self.tab >= 8 || self.sort >= 4 {
             return Err("unsupported or invalid view settings".into());
+        }
+        if self.layouts.values().any(|v| {
+            v.first() != Some(&0)
+                || v.len() > 32
+                || v.iter().any(|i| *i >= 32)
+                || v.iter().collect::<std::collections::BTreeSet<_>>().len() != v.len()
+        }) {
+            return Err("invalid columns".into());
         }
         Ok(())
     }

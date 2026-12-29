@@ -180,6 +180,9 @@ fn parse(
 }
 
 pub fn query(hours: u32) -> Result<Report> {
+    query_for(hours, None)
+}
+pub(crate) fn query_for(hours: u32, id: Option<&str>) -> Result<Report> {
     if !(1..=744).contains(&hours) {
         return Err("hours must be between 1 and 744".into());
     }
@@ -190,21 +193,29 @@ pub fn query(hours: u32) -> Result<Report> {
     let through = now.format("%Y-%m-%dT%H:%M:%S").to_string();
     let user = cli::current_user();
     let uid = runtime::euid();
+    let uid_arg = uid.to_string();
+    let mut args = vec![
+        "-X",
+        "--local",
+        "--noheader",
+        "--parsable2",
+        "--format=JobID%256,UID,Partition%128,State%64,ExitCode,End",
+        "-u",
+        &uid_arg,
+        "-S",
+        &since,
+        "-E",
+        &through,
+    ];
+    if let Some(id) = id {
+        if !scheduler::valid_job_id(id) {
+            return Err("invalid job ID".into());
+        }
+        args.extend(["-j", id]);
+    }
     let raw = process::run_with_env(
         Program::Sacct,
-        &[
-            "-X",
-            "--local",
-            "--noheader",
-            "--parsable2",
-            "--format=JobID%256,UID,Partition%128,State%64,ExitCode,End",
-            "-u",
-            &uid.to_string(),
-            "-S",
-            &since,
-            "-E",
-            &through,
-        ],
+        &args,
         Duration::from_secs(30),
         // --array requires Slurm 23.02. Expand grouped task IDs locally instead.
         &[("TZ", "UTC"), ("SLURM_BITSTR_LEN", "0")],

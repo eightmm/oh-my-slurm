@@ -1,6 +1,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod advice;
 pub mod agent;
+pub mod analytics;
 pub mod batch;
 pub mod benchmark;
 pub mod cli;
@@ -19,6 +21,7 @@ pub mod model;
 pub mod node_telemetry;
 pub mod notify;
 pub mod packaging;
+pub mod placement;
 pub mod policy;
 pub mod process;
 pub mod queue;
@@ -28,6 +31,7 @@ pub mod rules;
 pub mod runtime;
 pub mod scheduler;
 pub mod terminal;
+pub mod trends;
 pub mod ui;
 mod ui_find;
 mod ui_input;
@@ -36,6 +40,7 @@ mod ui_preferences;
 pub mod update;
 pub mod usage;
 pub mod users;
+pub mod views;
 pub mod welcome;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

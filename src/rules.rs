@@ -50,14 +50,78 @@ pub fn classify(gpu: &Gpu, ignored: &BTreeSet<String>) -> Class {
     Class::Free
 }
 
+pub fn scheduler_current(node: &Node) -> bool {
+    node.scheduler_available && node.scheduler_age_sec <= 30.0
+}
 pub fn schedulable(node: &Node) -> bool {
     !node.stale
         && node.error.is_empty()
-        && node.scheduler_available
-        && node.scheduler_age_sec <= 30.0
-        && !["down", "drain", "fail", "maint", "unknown"]
-            .iter()
-            .any(|s| node.state.to_lowercase().contains(s))
+        && scheduler_current(node)
+        && (node.state.is_empty() || accepting(&node.state))
+}
+
+pub fn spare_cpus(node: &Node) -> Option<u32> {
+    let size = if node.cpus_usable.is_empty() {
+        &node.cpus
+    } else {
+        &node.cpus_usable
+    };
+    Some(
+        size.parse::<u32>()
+            .ok()?
+            .saturating_sub(node.cpu_alloc.parse().ok()?),
+    )
+}
+
+pub fn spare_ram(node: &Node) -> Option<u64> {
+    let reserved = if node.mem_reserved.is_empty() {
+        0
+    } else {
+        node.mem_reserved.parse::<u64>().ok()?
+    };
+    Some(
+        node.scheduler_mem_total
+            .parse::<u64>()
+            .ok()?
+            .saturating_sub(reserved)
+            .saturating_sub(node.mem_alloc.parse().ok()?),
+    )
+}
+
+// Missing slot IDs must not turn an allocation into free GPUs or a rogue process.
+pub fn reliable_allocations(node: &Node) -> bool {
+    if !scheduler_current(node) || node.stale || !node.error.is_empty() {
+        return false;
+    }
+    let mapped = node.gpus.iter().filter(|g| g.has_alloc()).count();
+    if scheduler::gpu_count(&node.gres_used) as usize > mapped {
+        return false;
+    }
+    !node.jobs.iter().any(|job| {
+        job.gpu_count > 0
+            && node.gpus.iter().filter(|g| g.has_job(&job.jobid)).count() < job.gpu_count as usize
+    })
+}
+
+pub fn job_gpus(job: &Job, nodes: &[Node]) -> usize {
+    let mapped = nodes
+        .iter()
+        .flat_map(|n| &n.gpus)
+        .filter(|g| g.has_job(&job.jobid))
+        .count();
+    if mapped > 0 {
+        return mapped;
+    }
+    let actual = nodes
+        .iter()
+        .flat_map(|n| &n.jobs)
+        .filter(|j| j.jobid == job.jobid)
+        .map(|j| j.gpu_count as usize)
+        .sum::<usize>();
+    if actual > 0 {
+        return actual;
+    }
+    job.gpu_count as usize * scheduler::expand_nodes(&job.node).map_or(1, |n| n.len().max(1))
 }
 
 /// Scheduler state only: true when Slurm may place new work on the node.
@@ -152,6 +216,7 @@ pub(crate) fn classes_with_ignored(
     now: f64,
     ignored: &BTreeSet<String>,
 ) -> Vec<Class> {
+    let reliable = reliable_allocations(node);
     node.gpus
         .iter()
         .map(|gpu| {
@@ -159,7 +224,9 @@ pub(crate) fn classes_with_ignored(
                 return Class::Unknown;
             }
             let class = classify(gpu, ignored);
-            if class == Class::Free && (!schedulable(node) || health(gpu, now).1 == 2) {
+            if (!reliable && matches!(class, Class::Free | Class::Rogue))
+                || (class == Class::Free && (!schedulable(node) || health(gpu, now).1 == 2))
+            {
                 Class::Unknown
             } else {
                 class
@@ -237,7 +304,7 @@ pub struct Waste {
 pub fn waste(nodes: &[Node], minimum: u64) -> Vec<Waste> {
     let ignored = ignored_users();
     let mut out = Vec::new();
-    for node in nodes.iter().filter(|n| !n.stale) {
+    for node in nodes.iter().filter(|n| reliable_allocations(n)) {
         for gpu in &node.gpus {
             let real: Vec<_> = gpu
                 .users
@@ -349,8 +416,26 @@ pub fn model_matches(label: &str, product: &str) -> bool {
             .filter(char::is_ascii_alphanumeric)
             .collect::<String>()
     };
+    let needle = normalize(label);
+    if !needle.is_empty()
+        && product
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w.eq_ignore_ascii_case(&needle))
+    {
+        return true;
+    }
     let product = normalize(product);
-    if product.contains(&normalize(label)) {
+    if needle.is_empty() {
+        return false;
+    }
+    if product.match_indices(&needle).any(|(i, _)| {
+        let before = product[..i].chars().next_back();
+        let after = product[i + needle.len()..].chars().next();
+        !(needle.starts_with(|c: char| c.is_ascii_digit())
+            && before.is_some_and(|c| c.is_ascii_digit())
+            || needle.ends_with(|c: char| c.is_ascii_digit())
+                && after.is_some_and(|c| c.is_ascii_digit()))
+    }) {
         return true;
     }
     let mut words = vec![String::new()];
@@ -525,47 +610,42 @@ pub fn capacity(nodes: &[Node], policy: &Policy) -> Capacity {
     let partitions = policy.partitions.as_slice();
     let mut out = Capacity::default();
     let mut gpus = BTreeMap::<(String, String), Startable>::new();
-    let spare = |total: &str, used: &str| {
-        number(total)
-            .zip(number(used))
-            .map(|(total, used)| (total - used).max(0.0) as u64)
-    };
     for node in nodes {
         let accepting = accepting(&node.state);
-        let current = node.scheduler_available && node.scheduler_age_sec <= 30.0;
-        // Slurm withholds specialized cores and MemSpecLimit from jobs.
-        let size = number(&node.cpus_usable).map_or(&node.cpus, |_| &node.cpus_usable);
-        let cpus = spare(size, &node.cpu_alloc);
+        let current = scheduler_current(node) && !node.stale && node.error.is_empty();
         if let Some(partition) = gpu_partition(node, nodes, partitions) {
             let used = typed_gpus(&node.gres_used);
-            let reserved = number(&node.mem_reserved).unwrap_or(0.0).max(0.0) as u64;
-            let memory = spare(&node.scheduler_mem_total, &node.mem_alloc)
-                .map(|free| free.saturating_sub(reserved));
-            let mem_per_gpu = if policy.memory_scheduled {
-                partition.mem_per_gpu
-            } else {
-                0
-            };
+            let room = crate::placement::policy_room(node, policy, partition);
             let known = current
-                && !node.gres_used.is_empty()
-                && cpus.is_some()
-                && (mem_per_gpu == 0 || memory.is_some());
+                && !used.is_empty()
+                && used.keys().all(|k| typed_gpus(&node.gres).contains_key(k))
+                && (node.gpus.is_empty() || reliable_allocations(node))
+                && room.is_some();
             if accepting && !known {
                 out.unknown.push(node.name.clone());
             }
-            let fits = if !accepting || !known || partition.state != "UP" {
-                0
+            let fits = if accepting && known {
+                room.unwrap_or_default()
             } else {
-                let by_cpu = cpus.unwrap_or(0) / u64::from(partition.cpus_per_gpu.max(1));
-                let by_mem = memory
-                    .unwrap_or(0)
-                    .checked_div(mem_per_gpu)
-                    .unwrap_or(u64::MAX);
-                by_cpu.min(by_mem).min(u64::from(u32::MAX)) as u32
+                0
             };
             let (mut offered, mut blocked) = (0, 0);
             for (model, total) in typed_gpus(&node.gres) {
-                let free = total.saturating_sub(used.get(&model).copied().unwrap_or(0));
+                let mut free = total.saturating_sub(used.get(&model).copied().unwrap_or(0));
+                if !node.gpus.is_empty() {
+                    free = free.min(
+                        node.gpus
+                            .iter()
+                            .zip(classes(node, runtime::now()))
+                            .filter(|(g, c)| {
+                                *c == Class::Free
+                                    && (model.is_empty()
+                                        || model_matches(&model, &g.name)
+                                        || typed_gpus(&node.gres).len() == 1)
+                            })
+                            .count() as u32,
+                    );
+                }
                 offered += free.min(fits);
                 blocked += free - free.min(fits);
                 let row = gpus
@@ -613,13 +693,10 @@ pub fn capacity(nodes: &[Node], policy: &Policy) -> Capacity {
                 size
             };
             row.total += cap;
-            if !accepting(&node.state) {
+            if !accepting(&node.state) || node.stale || !node.error.is_empty() {
                 continue;
             }
-            let usable = number(&node.cpus_usable).map_or(&node.cpus, |_| &node.cpus_usable);
-            let Some(idle) = spare(usable, &node.cpu_alloc)
-                .filter(|_| node.scheduler_available && node.scheduler_age_sec <= 30.0)
-            else {
+            let Some(idle) = spare_cpus(node).filter(|_| scheduler_current(node)) else {
                 known = false;
                 continue;
             };
@@ -629,7 +706,7 @@ pub fn capacity(nodes: &[Node], policy: &Policy) -> Capacity {
                 .filter(|job| job.partition == partition.name)
                 .map(|job| job.cpu_count)
                 .sum();
-            let free = cap.saturating_sub(used).min(idle as u32);
+            let free = cap.saturating_sub(used).min(idle);
             row.free += free;
             row.largest = row.largest.max(free);
         }
@@ -660,14 +737,6 @@ pub fn fit(
     ram: f64,
     partition: &str,
 ) -> Vec<FitResult> {
-    let normalize = |value: &str| {
-        value
-            .to_lowercase()
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect::<String>()
-    };
-    let wanted_model = normalize(model);
     nodes
         .iter()
         .filter(|n| gpus == 0 || n.has_gpu)
@@ -679,24 +748,19 @@ pub fn fit(
             if !partition.is_empty() && !node.partition.split(',').any(|p| p == partition) {
                 reasons.push("partition does not match".into());
             }
-            let gres_matches_model = !wanted_model.is_empty()
-                && node.gres.split(',').any(|g| {
-                    g.split('(')
-                        .next()
-                        .and_then(|s| s.split(':').nth(1))
-                        .is_some_and(|label| normalize(label) == wanted_model)
-                });
+            let gres = typed_gpus(&node.gres);
+            let typed = gres.keys().any(|k| !k.is_empty());
+            let label = gres.keys().find(|k| k.eq_ignore_ascii_case(model));
             let free = node
                 .gpus
                 .iter()
                 .zip(classes(node, runtime::now()))
                 .filter(|(gpu, class)| {
-                    let model_ok = wanted_model.is_empty()
-                        || if !gpu.name.is_empty() {
-                            normalize(&gpu.name).contains(&wanted_model)
-                                || gres_matches_model && model_matches(model, &gpu.name)
+                    let model_ok = model.is_empty()
+                        || if typed {
+                            label.is_some() && (gres.len() == 1 || model_matches(model, &gpu.name))
                         } else {
-                            gres_matches_model
+                            model_matches(model, &gpu.name)
                         };
                     *class == Class::Free
                         && (vram <= 0.0
@@ -707,18 +771,10 @@ pub fn fit(
             if gpus > 0 && free < (gpus as usize) {
                 reasons.push("insufficient free GPUs matching model/VRAM".into());
             }
-            if cpus > 0
-                && !number(&node.cpus)
-                    .zip(number(&node.cpu_alloc))
-                    .is_some_and(|(total, allocated)| total - allocated >= cpus as f64)
-            {
+            if cpus > 0 && spare_cpus(node).is_none_or(|n| n < cpus) {
                 reasons.push("insufficient scheduler CPU allocation headroom".into());
             }
-            if ram > 0.0
-                && !number(&node.scheduler_mem_total)
-                    .zip(number(&node.mem_alloc))
-                    .is_some_and(|(total, allocated)| total - allocated >= ram * 1024.0)
-            {
+            if ram > 0. && spare_ram(node).is_none_or(|n| (n as f64) < ram * 1024.) {
                 reasons.push("insufficient scheduler RAM allocation headroom".into());
             }
             FitResult {
@@ -808,6 +864,8 @@ mod tests {
         assert!(model_matches("6000ada", "NVIDIA RTX 6000 Ada Generation"));
         assert!(model_matches("2080ti", "NVIDIA GeForce RTX 2080 Ti"));
         assert!(!model_matches("a100", "NVIDIA H100 PCIe"));
+        assert!(!model_matches("h10", "NVIDIA H100 80GB"));
+        assert!(model_matches("h100", "NVIDIA H100 80GB"));
         assert!(!model_matches("6000ada", pro));
     }
 

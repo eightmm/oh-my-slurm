@@ -425,7 +425,7 @@ pub fn merge_filtered(
 pub fn window(days: u64) -> String {
     Local::now()
         .date_naive()
-        .checked_sub_days(Days::new(days))
+        .checked_sub_days(Days::new(days.saturating_sub(1)))
         .unwrap_or_else(|| Local::now().date_naive())
         .to_string()
 }

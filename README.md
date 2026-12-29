@@ -73,11 +73,24 @@ sgpu users              # Per-user resources
 sgpu host               # Controller resources
 sgpu usage 7 --daily    # GPU/CPU/RAM usage
 sgpu fit 1 --nodes 2    # Multi-node fit (--cpu-only for CPU jobs)
+sgpu free --partition gpu              # Total and largest single-node availability
+sgpu wait-free 2 --same-node --timeout 600
+sgpu check train.sh                    # Inspect SBATCH directives without execution
+sgpu stats 12345                       # Your sampled job
+sgpu diagnose 12345                    # Failure signals and next checks
+sgpu recommend 12345                   # Sizing estimate from an earlier run
+sgpu compare 12345 12346               # Compare sampled jobs
+sgpu trends 30 --json                  # Hour, model and partition summaries
+sgpu energy 7                          # Estimated GPU energy
+sgpu health                            # Current device health
+sgpu events 7                          # State transitions
 sgpu logs 12345 -e -f   # Follow stderr (with finished-job WorkDir fallback)
 sgpu doctor             # Collection, PID, and shared-dir checks
 sgpu welcome            # Full login screen, published data only
 sgpu guide              # Partitions, limits, submit examples and site rules
 ```
+
+See [job analysis and cluster history](docs/ANALYSIS.md) for sampling, retention and alerts.
 
 | Control | Action |
 |---|---|
@@ -85,6 +98,9 @@ sgpu guide              # Partitions, limits, submit examples and site rules
 | Click `↕` · `s` / `S` | Header sorting (all sortable tabs & History) · reverse |
 | `u` / `p` / `m` | User / partition / highlighted-account filters |
 | `U` / `P` | Search & select a user / partition (`Ctrl+U` or `[×]` clears query) |
+| `M` / `H` / `L` / `B` | Personal dashboard / hide dashboard / dense rows / pause refresh |
+| `C` | Choose columns with ↑↓, toggle with Space, move with ←→, reset with 0, close with Enter |
+| `f` / `w` / `e` | Filtered availability / waste / export visible table as JSON under `exports/` |
 | `E` / `F` | Explain pending job / my 24h failure report |
 | `v` (Jobs / Usage) · `D` | Jobs: all / running / pending · Usage: user / daily · window 7d / 14d / 30d |
 | `h` (History popup) | Filter (`/`) · `s` / `S` / click `↕` sort · `0` reset · 2×click / Enter detail |

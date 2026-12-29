@@ -285,6 +285,21 @@ fn collector_merges_push_payload_without_a_node_request_and_preserves_inventory_
         );
     }
     assert!(cluster.state.join("inventory.json").exists());
+    let private = cluster
+        .state
+        .join(format!("stats-{}.json", runtime::euid()));
+    let stats = fs::read_to_string(&private).unwrap();
+    assert!(!stats.contains("/private/owner") && !stats.contains("NEVER_EXPORTED"));
+    let doc: serde_json::Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(doc["jobs"]["42"]["polls"], 2);
+    assert_eq!(doc["jobs"]["42"]["cpu_cores"]["mean"], 1.);
+    assert_eq!(doc["jobs"]["42"]["gpu_util_pct"]["samples"], 1);
+    assert_eq!(
+        fs::metadata(private).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let public = fs::read_to_string(cluster.state.join("cluster-history.json")).unwrap();
+    assert!(!public.contains("fixture") && !public.contains("train"));
     assert!(cluster.root.path().exists());
 }
 

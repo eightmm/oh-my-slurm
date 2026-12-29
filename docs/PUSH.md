@@ -73,7 +73,8 @@ untrusted telemetry or build timestamps.
 ## Automatic agent updates
 
 Re-running the README command on the master updates the controller and reconciles
-the Slurm node inventory. Nodes already running the requested version are kept.
+the Slurm node inventory. Nodes already running the requested version are kept, so a
+release that changes the agent needs a new version number.
 A successful master installation publishes its native agent
 under `<AGENT_DIR>/.sgpu-updates/<architecture>`. The node supervisor checks
 every 60 seconds, copies a newer version to local storage and checks its loader

@@ -976,3 +976,211 @@ fn logs_falls_back_to_sacct_workdir_and_enforces_owner_and_symlink_guards() {
     write_sacct(format!("55|{uid}|relative/workdir"));
     assert!(!fixture.run(&["logs", "55"]).status.success());
 }
+
+#[test]
+fn placement_and_waste_fail_closed_and_reports_use_calendar_windows() {
+    let f = Fixture::new();
+    let path = f.data.join("data.json");
+    let mut data: Snapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let publish = |d: &Snapshot| fs::write(&path, serde_json::to_vec(d).unwrap()).unwrap();
+    let miss = |args: &[&str]| {
+        let out = f.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let raw: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(raw["satisfied"], false);
+        assert!(raw["sbatch"].is_null());
+    };
+    let original = data.nodes[0].clone();
+    for n in [
+        Node {
+            state: "idle*".into(),
+            ..original.clone()
+        },
+        Node {
+            gres_used: "gpu:h100:1(IDX:0)".into(),
+            ..original.clone()
+        },
+        Node {
+            cpus_usable: "4".into(),
+            cpu_alloc: "4".into(),
+            ..original.clone()
+        },
+        Node {
+            mem_reserved: "131072".into(),
+            ..original.clone()
+        },
+    ] {
+        data.nodes = vec![n];
+        publish(&data);
+        miss(&["fit", "1", "--cpus", "1", "--ram", "1", "--json"]);
+    }
+    data.nodes = vec![
+        original.clone(),
+        Node {
+            name: "gpu2".into(),
+            partition: "other".into(),
+            ..original
+        },
+    ];
+    publish(&data);
+    miss(&["fit", "1", "--nodes", "2", "--json"]);
+    miss(&["fit", "1", "--model", "h10", "--json"]);
+    data.errors = "squeue failed".into();
+    data.nodes[0].gpus[0].users.push("demo".into());
+    publish(&data);
+    for verb in ["waste", "me", "users"] {
+        let out = f.run(&[verb, "--json"]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    let today = chrono::Local::now().date_naive();
+    assert_eq!(sgpu::usage::window(1), today.to_string());
+    fs::write(f.bin.join("sacct"),"#!/bin/sh\necho '42|demo|job|gpu|gres/gpu=2|2025-10-31T22:00:00|2025-10-31T23:00:00|2025-11-01T01:00:00|COMPLETED|0:0|02:00:00|/work'\n").unwrap();
+    let out = successful(f.run(&["report", "2025-11", "--json"]));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["outcomes"]["COMPLETED"]["gpu_hours"], 2.0);
+}
+
+#[test]
+fn private_stats_and_diagnosis_use_verified_sources() {
+    let f = Fixture::new();
+    let path = f.state.join(format!("stats-{}.json", runtime::euid()));
+    fs::write(
+        &path,
+        json!({"version":1,"jobs":{"42":{"jobid":"42","last":runtime::now(),"oom_kill_max":1}}})
+            .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!f.run(&["stats", "42"]).status.success());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(successful(f.run(&["stats", "42", "--json"])).contains("oom_kill_max"));
+    fs::write(&f.log, "secret CUDA out of memory").unwrap();
+    let hints = successful(f.run(&["diagnose", "42", "--json"]));
+    assert!(
+        hints.contains("Host memory") && hints.contains("CUDA memory") && !hints.contains("secret")
+    );
+    assert!(!f.run(&["diagnose", "../42"]).status.success());
+}
+
+#[test]
+fn wait_placement_and_policy_are_consistent() {
+    let f = Fixture::new();
+    let path = f.data.join("data.json");
+    let mut data: Snapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut second = data.nodes[0].clone();
+    second.name = "gpu2".into();
+    data.nodes.push(second);
+    data.policy.qos.push(sgpu::model::Qos {
+        name: "limited".into(),
+        gpus_per_job: 1,
+        ..Default::default()
+    });
+    fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    assert!(
+        f.run(&["wait-free", "2", "--timeout", "2"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        f.run(&["wait-free", "2", "--same-node", "--timeout", "1"])
+            .status
+            .code(),
+        Some(124)
+    );
+    assert!(
+        f.run(&[
+            "wait-free",
+            "1",
+            "--nodes",
+            "2",
+            "--vram",
+            "70",
+            "--cpus",
+            "8",
+            "--model",
+            "h100",
+            "--timeout",
+            "2"
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        !f.run(&["fit", "1", "--nodes", "2", "--qos", "limited"])
+            .status
+            .success()
+    );
+    let out = successful(f.run(&["fit", "--exclude", "gpu1", "--no-pin", "--qos", "limited"]));
+    assert!(
+        out.contains("--exclude=gpu1") && !out.contains("-w gpu") && out.contains("--qos=limited")
+    );
+}
+
+#[test]
+fn check_never_executes_script_or_runs_commands() {
+    let f = Fixture::new();
+    let script = f.root.path().join("script.sh");
+    let marker = f.root.path().join("unexpected");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n#SBATCH --gres=gpu:h100:1 --mem=5G -c2\n touch {}",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let out = successful(f.run(&["check", script.to_str().unwrap(), "--json"]));
+    assert!(out.contains("gpu1") && !marker.exists());
+    fs::write(
+        &script,
+        "#!/bin/sh\n#SBATCH --mem=5G --mem-per-cpu=10M\ntrue",
+    )
+    .unwrap();
+    assert_eq!(
+        f.run(&["check", script.to_str().unwrap()]).status.code(),
+        Some(1)
+    );
+}
+
+#[test]
+fn published_views_read_only_and_conditional_reporting() {
+    let f = Fixture::new();
+    let path = f.data.join("data.json");
+    let mut data: Snapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    data.policy.observed_at = runtime::now();
+    data.pending[0].dependency = "afterok:42".into();
+    data.pending[0].jobid = "44_1".into();
+    fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    for cmd in [
+        ["free", "--json"],
+        ["nodes", "--json"],
+        ["top", "--json"],
+        ["health", "--json"],
+    ] {
+        let doc: serde_json::Value = serde_json::from_str(&successful(f.run(&cmd))).unwrap();
+        assert_eq!(doc["free_gpus"], 1);
+        assert_eq!(doc["rows"].as_array().unwrap().len(), 1);
+    }
+    assert!(successful(f.run(&["watch", "health", "--count", "1", "--json"])).contains("gpu1"));
+    assert!(successful(f.run(&["export"])).starts_with("node,partition"));
+    assert!(successful(f.run(&["array", "44"])).contains("44_1"));
+    assert!(successful(f.run(&["deps", "44_1"])).contains("running"));
+    assert!(successful(f.run(&["priority"])).contains("44_1"));
+    assert!(successful(f.run(&["limits", "--json"])).contains("qos"));
+    assert!(!f.run(&["trends", "7"]).status.success());
+    let file = f.state.join("cluster-history.json");
+    fs::write(&file, r#"{"version":1,"days":{},"states":{},"events":[]}"#).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    for cmd in ["energy", "events", "trends"] {
+        let doc: serde_json::Value =
+            serde_json::from_str(&successful(f.run(&[cmd, "7", "--json"]))).unwrap();
+        assert_eq!(doc["version"], 1);
+    }
+    assert!(!f.run(&["trends", "91"]).status.success());
+    let report = successful(f.run(&[
+        "report",
+        &chrono::Local::now().format("%Y-%m").to_string(),
+        "--json",
+    ]));
+    assert!(report.contains("power_gpu_h") && report.contains("p95_wait_sec"));
+}

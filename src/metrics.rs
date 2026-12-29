@@ -82,6 +82,7 @@ pub fn format(snapshot: &Snapshot, now: f64) -> String {
     ] {
         out.emit(name, &[], value as f64);
     }
+    let mut partitions = BTreeMap::<&str, usize>::new();
     let mut total = 0;
     let mut allocated = 0;
     let mut free = 0;
@@ -156,13 +157,41 @@ pub fn format(snapshot: &Snapshot, now: f64) -> String {
             }
         }
         let classes = rules::classes(node, now);
+        let raw_free = classes.iter().filter(|c| **c == Class::Free).count();
+        let usable = raw_free.min(crate::placement::capacity(node, snapshot, ""));
+        free += usable;
+        out.emit(
+            "sgpu_node_schedulable",
+            &labels,
+            f64::from(
+                rules::schedulable(node)
+                    && snapshot.errors.is_empty()
+                    && snapshot.scheduler.error.is_empty()
+                    && snapshot.scheduler.job_backend != "unavailable",
+            ),
+        );
+        out.emit("sgpu_node_gpus_available", &labels, usable as f64);
+        if rules::scheduler_current(node) && !node.stale {
+            if let Some(cpu) = rules::spare_cpus(node) {
+                out.emit("sgpu_node_cpus_spare", &labels, cpu as f64);
+            }
+            if let Some(mib) = rules::spare_ram(node) {
+                out.emit("sgpu_node_memory_spare_mib", &labels, mib as f64);
+            }
+        }
+        for p in node
+            .partition
+            .split(',')
+            .filter(|p| !p.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            *partitions.entry(p).or_default() +=
+                raw_free.min(crate::placement::capacity(node, snapshot, p));
+        }
         for (gpu, class) in node.gpus.iter().zip(classes) {
             total += 1;
             if gpu.has_alloc() {
                 allocated += 1;
-            }
-            if class == Class::Free {
-                free += 1;
             }
             if !node.stale && gpu.idle_sec > 0 {
                 idle += 1;
@@ -249,6 +278,28 @@ pub fn format(snapshot: &Snapshot, now: f64) -> String {
         ("rogue", rogue),
     ] {
         out.emit(&format!("sgpu_gpus_{name}"), &[], value as f64);
+    }
+    for (p, count) in partitions {
+        out.emit(
+            "sgpu_partition_gpus_available",
+            &[("partition", p)],
+            count as f64,
+        );
+    }
+    let mut pending = BTreeMap::new();
+    for job in &snapshot.pending {
+        let group = match job.reason.as_str() {
+            "Resources" => "resources",
+            "Priority" => "priority",
+            s if s.starts_with("Dependency") => "dependency",
+            s if s.starts_with("QOS") || s.starts_with("Assoc") => "policy",
+            s if s.starts_with("JobHeld") => "held",
+            _ => "other",
+        };
+        *pending.entry(group).or_insert(0usize) += 1;
+    }
+    for (group, count) in pending {
+        out.emit("sgpu_pending_by_reason", &[("group", group)], count as f64);
     }
     let max = runtime::env_seconds("SLURM_GPU_TUI_METRICS_PENDING_MAX", 100.0, 0.0) as usize;
     for job in snapshot.pending.iter().take(max) {
@@ -564,6 +615,8 @@ mod tests {
         };
         let text = format(&snapshot, 100.0);
         assert!(text.contains("sgpu_jobs_pending 150\n"));
+        assert!(text.contains("sgpu_pending_by_reason{group=\"other\"} 150\n"));
+        assert!(text.contains("sgpu_node_gpus_available{node=\"gpu1\"} 0\n"));
         assert_eq!(
             text.lines()
                 .filter(|l| l.starts_with("sgpu_pending_job_info{"))

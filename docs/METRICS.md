@@ -16,6 +16,10 @@ Important series include:
 | `sgpu_nodes_total`, `sgpu_nodes_up`, `sgpu_nodes_stale` | Inventory/publication status |
 | `sgpu_node_data_age_seconds`, `sgpu_node_scheduler_age_seconds` | Observation ages; -1 means unknown |
 | `sgpu_gpus_total`, `sgpu_gpus_allocated`, `sgpu_gpus_free` | GPU inventory/allocation/schedulable free capacity |
+| `sgpu_node_schedulable`, `sgpu_node_gpus_available` | Node acceptance and usable GPU count after published resource defaults |
+| `sgpu_node_cpus_spare`, `sgpu_node_memory_spare_mib` | Scheduler headroom when known |
+| `sgpu_partition_gpus_available` | Per-partition availability. Partitions can share nodes |
+| `sgpu_pending_by_reason` | Full pending counts grouped by resources, priority, dependency, policy, held or other |
 | `sgpu_jobs_running`, `sgpu_jobs_pending` | Full snapshot counts |
 | `sgpu_gpu_*`, `sgpu_node_*` | GPU utilization/health, RAM, CPU, PSI, power and identity; `sgpu_gpu_allocated` joins co-owners on shared GPUs |
 | `sgpu_gpu_job_info` | Per-(node, gpu, user, jobid, jobname) allocation mapping across exclusive and shared GPUs |

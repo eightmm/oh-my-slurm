@@ -20,6 +20,43 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[derive(Clone, Deserialize, Serialize)]
+pub struct FreeAlert {
+    pub gpus: u32,
+    #[serde(default = "one")]
+    pub nodes: usize,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub partition: String,
+    #[serde(default)]
+    pub qos: String,
+    #[serde(default)]
+    pub cpus: u32,
+    #[serde(default)]
+    pub ram: f64,
+    #[serde(default)]
+    pub vram: f64,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub stable_sec: u32,
+}
+fn one() -> usize {
+    1
+}
+
+pub fn available_once(text: &str) -> Result<()> {
+    let cfg = Config::load(&config_path());
+    if !cfg.enabled() {
+        return Err("Slack config requires a channel and bot token".into());
+    }
+    Slack::new()?
+        .post(&cfg, &cfg.channel, &escape(text), None)
+        .ok_or("Slack notification failed")?;
+    Ok(())
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -42,6 +79,7 @@ pub struct Config {
     pub dm_users: BTreeMap<String, String>,
     pub pending_alert_hours: f64,
     pub free_gpus_min: usize,
+    pub free_alerts: Vec<FreeAlert>,
     pub mem_fair_factor: f64,
     pub disk_alert_pct: f64,
 }
@@ -67,6 +105,7 @@ impl Default for Config {
             dm_users: BTreeMap::new(),
             pending_alert_hours: 0.0,
             free_gpus_min: 0,
+            free_alerts: Vec::new(),
             mem_fair_factor: 0.0,
             disk_alert_pct: 85.0,
         }
@@ -238,6 +277,7 @@ struct Persistent {
     last_sent: BTreeMap<String, f64>,
     oom_kills: BTreeMap<String, u64>,
     free_was_below: bool,
+    ready: BTreeSet<String>,
     thread_day: String,
     thread_ts: String,
 }
@@ -251,6 +291,7 @@ impl Default for Persistent {
             last_sent: BTreeMap::new(),
             oom_kills: BTreeMap::new(),
             free_was_below: true,
+            ready: Default::default(),
             thread_day: String::new(),
             thread_ts: String::new(),
         }
@@ -290,6 +331,7 @@ impl Persistent {
                 .filter_map(|(k, v)| v.as_u64().filter(|&n| n > 0).map(|n| (k.clone(), n)))
                 .collect();
         }
+        state.ready = serde_json::from_value(raw["ready"].clone()).unwrap_or_default();
         state.jobs = serde_json::from_value(raw["jobs"].clone()).unwrap_or_default();
         state.free_was_below = raw["free_was_below"].as_bool().unwrap_or(true);
         state.thread_day = raw["thread_day"].as_str().unwrap_or("").into();
@@ -438,6 +480,7 @@ pub struct Notifier {
     pending_down: BTreeMap<String, f64>,
     pending_blind: BTreeMap<String, f64>,
     pending_rogue: BTreeMap<String, f64>,
+    ready_since: BTreeMap<String, f64>,
     last_bytes: Vec<u8>,
 }
 
@@ -459,7 +502,7 @@ fn outcome_states(runner: &dyn Runner, ids: &[String]) -> BTreeMap<String, Strin
             "-X",
             "-n",
             "-o",
-            "JobIDRaw,State",
+            "JobID%256,State",
             "--parsable2",
         ],
         Duration::from_secs(10),
@@ -509,7 +552,24 @@ impl Notifier {
         std::thread::spawn(move || {
             while let Ok(event) = receiver.recv() {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let states = outcome_states(runner.as_ref(), &event.lookup);
+                    let mut states = outcome_states(runner.as_ref(), &event.lookup);
+                    for delay in [250, 750] {
+                        let missing: Vec<_> = event
+                            .lookup
+                            .iter()
+                            .filter(|id| {
+                                states.get(*id).is_none_or(|v| {
+                                    matches!(v.as_str(), "RUNNING" | "PENDING" | "COMPLETING")
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        if missing.is_empty() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(delay));
+                        states.extend(outcome_states(runner.as_ref(), &missing));
+                    }
                     for (id, job) in &event.jobs {
                         let state = states.get(id).map(String::as_str).unwrap_or("");
                         let failed = ["FAILED", "OUT_OF_MEMORY", "TIMEOUT", "NODE_FAIL"]
@@ -576,6 +636,7 @@ impl Notifier {
             pending_down: BTreeMap::new(),
             pending_blind: BTreeMap::new(),
             pending_rogue: BTreeMap::new(),
+            ready_since: Default::default(),
             last_bytes: Vec::new(),
         })
     }
@@ -626,6 +687,10 @@ impl Notifier {
             return;
         }
         self.state.last_sent.remove(key);
+        self.state.ready.remove(key);
+        if key == "free" {
+            self.state.free_was_below = true;
+        }
         if let Some(node) = key.strip_prefix("down:") {
             self.state.down.remove(node);
         }
@@ -735,7 +800,12 @@ impl Notifier {
                 self.alert(format!("{tier}:{}", disk.mount), text, None, true, now);
             }
         }
-        let clean = snapshot.errors.is_empty() && snapshot.scheduler.job_backend != "unavailable";
+        let clean = snapshot.errors.is_empty()
+            && snapshot.scheduler.error.is_empty()
+            && snapshot.scheduler.job_backend != "unavailable";
+        if !clean {
+            self.ready_since.clear();
+        }
         if clean {
             for node in &snapshot.nodes {
                 let down = ["down", "drain", "fail", "err", "boot"]
@@ -914,6 +984,7 @@ impl Notifier {
                         );
                     }
                     if self.config.rogue_alert
+                        && rules::reliable_allocations(node)
                         && rules::classify(gpu, &ignored) == rules::Class::Rogue
                     {
                         let users = gpu
@@ -1056,18 +1127,22 @@ impl Notifier {
             let pending: BTreeSet<_> = snapshot.pending.iter().map(|p| p.jobid.clone()).collect();
             self.state.pend_seen.retain(|id, _| pending.contains(id));
             for job in &snapshot.pending {
+                if matches!(
+                    job.reason.as_str(),
+                    "Dependency"
+                        | "DependencyNeverSatisfied"
+                        | "BeginTime"
+                        | "JobHeldUser"
+                        | "JobHeldAdmin"
+                        | "JobArrayTaskLimit"
+                ) {
+                    self.state.pend_seen.remove(&job.jobid);
+                    continue;
+                }
                 let since = *self.state.pend_seen.entry(job.jobid.clone()).or_insert(now);
+                let since = rules::parse_timestamp(&job.eligible_time).unwrap_or(since);
                 if valid_threshold(self.config.pending_alert_hours)
-                    && now - since >= self.config.pending_alert_hours * 3600.0
-                    && !matches!(
-                        job.reason.as_str(),
-                        "Dependency"
-                            | "DependencyNeverSatisfied"
-                            | "BeginTime"
-                            | "JobHeldUser"
-                            | "JobHeldAdmin"
-                            | "JobArrayTaskLimit"
-                    )
+                    && now - since >= self.config.pending_alert_hours * 3600.
                 {
                     self.alert(
                         format!("pending:{}", job.jobid),
@@ -1084,13 +1159,55 @@ impl Notifier {
                     );
                 }
             }
+            let mut live = BTreeSet::new();
+            for rule in self.config.free_alerts.clone().into_iter().take(64) {
+                if rule.gpus == 0 || rule.nodes == 0 || rule.ram < 0. || rule.vram < 0. {
+                    continue;
+                }
+                let key = format!("available:{}", serde_json::to_string(&rule)?);
+                let plan = crate::placement::plan(
+                    snapshot,
+                    crate::placement::Demand {
+                        gpus: rule.gpus,
+                        cpus: rule.cpus,
+                        ram: rule.ram,
+                        vram: rule.vram,
+                        model: &rule.model,
+                        partition: &rule.partition,
+                        qos: &rule.qos,
+                        exclude: "",
+                    },
+                    rule.nodes,
+                );
+                if plan.chosen.is_empty() {
+                    continue;
+                }
+                live.insert(key.clone());
+                let since = *self.ready_since.entry(key.clone()).or_insert(now);
+                if now - since >= f64::from(rule.stable_sec) && !self.state.ready.contains(&key) {
+                    let text = format!(
+                        "{} · {} × {} GPU {} · {} · {}",
+                        self.config.language("Matching capacity", "조건에 맞는 GPU"),
+                        rule.nodes,
+                        rule.gpus,
+                        escape(&rule.model),
+                        escape(&plan.partition),
+                        escape(&plan.chosen.join(","))
+                    );
+                    self.alert(key.clone(), text, rule.user.as_deref(), false, now);
+                    if self.state.last_sent.contains_key(&key) {
+                        self.state.ready.insert(key);
+                    }
+                }
+            }
+            self.state.ready.retain(|k| live.contains(k));
+            self.ready_since.retain(|k, _| live.contains(k));
             if self.config.free_gpus_min > 0 {
                 let free = snapshot
                     .nodes
                     .iter()
-                    .flat_map(|n| rules::classes(n, now))
-                    .filter(|c| *c == rules::Class::Free)
-                    .count();
+                    .map(|n| crate::placement::available(n, snapshot, ""))
+                    .sum::<usize>();
                 let below = free < self.config.free_gpus_min;
                 if !below && self.state.free_was_below {
                     self.alert(
@@ -1105,7 +1222,8 @@ impl Notifier {
                         now,
                     );
                 }
-                self.state.free_was_below = below;
+                self.state.free_was_below = below
+                    || (self.state.free_was_below && !self.state.last_sent.contains_key("free"));
             }
         }
         self.save(now)
@@ -1253,6 +1371,50 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(notifier.backlog(), 0);
+    }
+    #[test]
+    fn conditions_require_continuous_matching_capacity_and_send_once() {
+        let (_tmp, mut notifier, transport) =
+            setup(json!({"free_alerts":[{"gpus":1,"model":"h100","stable_sec":4,"user":"alice"}]}));
+        let mut data = snapshot();
+        data.nodes.push(crate::model::Node {
+            name: "n".into(),
+            state: "idle".into(),
+            gpus: vec![crate::model::Gpu {
+                name: "H100".into(),
+                util: "0".into(),
+                mem_used: "0".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        for t in [100, 103, 106, 109] {
+            data.nodes[0].stale = t == 103;
+            notifier.process(&data, &BTreeMap::new(), t as f64).unwrap();
+        }
+        drain(&notifier);
+        assert!(
+            !transport
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, msg, _)| msg.contains("Matching capacity"))
+        );
+        for t in [111., 114.] {
+            notifier.process(&data, &BTreeMap::new(), t).unwrap();
+        }
+        drain(&notifier);
+        assert_eq!(
+            transport
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, msg, _)| msg.contains("Matching capacity"))
+                .count(),
+            2
+        );
     }
     #[test]
     fn finished_failure_tail_is_only_sent_to_the_captured_owner_dm() {
