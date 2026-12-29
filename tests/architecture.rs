@@ -97,6 +97,10 @@ fn maintained_docs_have_resolvable_local_links_and_no_removed_setup() {
     for name in [
         "README.md",
         "docs/README.ko.md",
+        "docs/USAGE.md",
+        "docs/USAGE.ko.md",
+        "docs/ANALYSIS.md",
+        "docs/ANALYSIS.ko.md",
         "docs/PUSH.md",
         "docs/ALERTS.md",
         "docs/METRICS.md",

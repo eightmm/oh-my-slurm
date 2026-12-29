@@ -111,13 +111,17 @@ pub enum Command {
     Stats(crate::analytics::JobOptions),
     /// Correlate accounting, resource samples and private log signatures.
     Diagnose(crate::analytics::JobOptions),
+    /// Print the installed version.
     Version,
+    /// Print the full published snapshot as JSON.
     Json,
+    /// Print one plain-text cluster overview and exit.
     Once,
     #[command(about = "Short login overview from published data only; never queries Slurm")]
     Welcome(crate::welcome::Options),
     #[command(about = "Partitions, limits, submission examples, site rules and contact")]
     Guide(crate::guide::Options),
+    /// Check collection, process attribution and shared directories.
     Doctor {
         #[arg(long)]
         json: bool,
@@ -132,6 +136,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// My running and pending jobs, idle GPUs and weekly usage.
     Me {
         #[arg(long)]
         json: bool,
@@ -150,12 +155,14 @@ pub enum Command {
     Failures(FailureOptions),
     #[command(about = "Pending jobs by numeric priority, with reasons and wait times")]
     Queue(QueueOptions),
+    /// Allocated GPUs that stay idle, with user and job.
     Waste {
         #[arg(short, long)]
         verbose: bool,
         #[arg(long)]
         json: bool,
     },
+    /// GPU, CPU and RAM hours by user or day.
     Usage {
         #[arg(default_value="7",value_parser=positive)]
         days: usize,
@@ -164,6 +171,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Finished and running jobs from accounting, with queue waits.
     Jobs {
         #[arg(default_value="7",value_parser=positive)]
         days: usize,
@@ -172,6 +180,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Monthly usage, outcomes and queue waits as Markdown or JSON.
     Report {
         month: Option<String>,
         #[arg(long)]
@@ -179,63 +188,91 @@ pub enum Command {
     },
     /// Wait for aggregate capacity or one placement (--same-node).
     WaitFree {
+        /// Require all GPUs on one node.
         #[arg(long)]
         same_node: bool,
+        /// Number of nodes; other amounts are per node.
         #[arg(long,default_value="1",value_parser=positive)]
         nodes: usize,
+        /// Consecutive ready publications required.
         #[arg(long,default_value="1",value_parser=positive)]
         stable: usize,
+        /// Give up after this many seconds (exit 124).
         #[arg(long,value_parser=positive)]
         timeout: Option<usize>,
+        /// GPU model, such as h100.
         #[arg(long, default_value = "")]
         model: String,
+        /// Check this QOS's published limits.
         #[arg(long, default_value = "")]
         qos: String,
+        /// Node names to skip, comma-separated.
         #[arg(long, default_value = "")]
         exclude: String,
+        /// Minimum total VRAM per GPU, GiB.
         #[arg(long,default_value="0",value_parser=resource)]
         vram: f64,
+        /// Minimum spare RAM per node, GiB.
         #[arg(long,default_value="0",value_parser=resource)]
         ram: f64,
+        /// Minimum spare CPUs per node.
         #[arg(long, default_value_t = 0)]
         cpus: u32,
+        /// Also ring the terminal bell or post to Slack.
         #[arg(long,value_parser=["slack","bell"])]
         notify: Option<String>,
+        /// GPUs wanted.
         #[arg(default_value="1",value_parser=positive)]
         count: usize,
+        /// Only this partition.
         #[arg(long, default_value = "")]
         partition: String,
+        /// Seconds between checks.
         #[arg(long,default_value="10",value_parser=positive)]
         interval: usize,
     },
+    /// Find nodes that fit a request now and print an sbatch example.
     Fit {
+        /// Check this QOS's published limits.
         #[arg(long, default_value = "")]
         qos: String,
+        /// Node names to skip, comma-separated.
         #[arg(long, default_value = "")]
         exclude: String,
+        /// Leave -w out of the sbatch example.
         #[arg(long)]
         no_pin: bool,
+        /// GPUs per node.
         #[arg(default_value="1",value_parser=positive)]
         count: usize,
+        /// Minimum total VRAM per GPU, GiB.
         #[arg(long,default_value="0",value_parser=resource)]
         vram: f64,
+        /// Only this partition.
         #[arg(long, default_value = "")]
         partition: String,
+        /// GPU model, such as h100.
         #[arg(long, default_value = "")]
         model: String,
+        /// Minimum spare CPUs per node.
         #[arg(long,value_parser=positive)]
         cpus: Option<usize>,
+        /// Minimum spare RAM per node, GiB.
         #[arg(long,default_value="0",value_parser=resource)]
         ram: f64,
+        /// Show why other nodes were skipped.
         #[arg(long)]
         explain: bool,
+        /// Ignore GPUs and fit a CPU job.
         #[arg(long)]
         cpu_only: bool,
+        /// Number of nodes; other amounts are per node.
         #[arg(long,default_value="1",value_parser=positive)]
         nodes: usize,
         #[arg(long)]
         json: bool,
     },
+    /// Measure rendering speed with synthetic or recorded snapshots.
     Bench {
         #[arg(long,default_value="128",value_parser=positive)]
         nodes: usize,
@@ -248,10 +285,13 @@ pub enum Command {
         #[arg(long, value_parser=positive, requires = "suite")]
         jobs: Option<usize>,
     },
+    /// Show or follow a job's stdout or stderr.
     Logs {
         jobid: String,
+        /// Keep printing new output.
         #[arg(short, long)]
         follow: bool,
+        /// Read stderr instead of stdout.
         #[arg(short = 'e', long = "err")]
         err: bool,
     },
